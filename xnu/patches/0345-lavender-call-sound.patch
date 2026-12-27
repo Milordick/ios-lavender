@@ -1,0 +1,331 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1494,6 +1494,7 @@
+ static void sa_write_done(uint32_t token, uint32_t status);
+ static void sa_handle(uint32_t token, uint32_t handle);
+ static void sa_copp(uint32_t token, uint32_t status, uint32_t copp);
++static void vc_tick(void);
+ static unsigned sa_ms(unsigned t);
+ 
+ static vm_offset_t adsp_hwlock, adsp_apcs;
+@@ -2013,6 +2014,7 @@
+ 		sa_tick();
+ 		mic_tick();
+ 		ear_tick();
++		vc_tick();
+ 		jack_tick();
+ 		dg_tick(t);
+ 		while (gl_desc != NULL && !stop) {
+@@ -2523,6 +2525,19 @@
+ 	}
+ }
+ 
++/* 0345: the sound of phone calls, below */
++static struct {
++	volatile uint32_t want;
++	uint32_t step, status, version, ports[3];       /* the sessions' handles: MVM, CVS, CVP */
++	bool rsp, failed, asked, attached, started;
++	uint64_t until;
++	char name[20];
++} vc;
++#define VC_CMD          3300u                   /* tokens of the commands: + step */
++#define VC_RUN          13u
++#define vc_need()       (vc.step != 0 || (vc.want && !vc.failed))
++static void vc_answer(const uint8_t *d, uint32_t token, uint32_t status);
++
+ static void
+ apr_handle(const uint8_t *d, uint32_t len)
+ {
+@@ -2575,7 +2590,19 @@
+ 	} else if (opcode == APR_BASIC_RSP && plen >= 8) {
+ 		memcpy(w, pl, 8);
+ 		if (!(snd_quiet || mic_quiet) || w[1]) printf("SWEET ADSP: APR basic response: opcode 0x%08x status 0x%x\n", w[0], w[1]);
+-		sa_answer(token, w[1]);
++		if (token >= VC_CMD && token < VC_CMD + 100) {
++			vc_answer(d, token, w[1]);
++		} else {
++			sa_answer(token, w[1]);
++		}
++	} else if (opcode == 0x00011379u && plen >= 4) {        /* 0345: the voice driver's version, a text */
++		char v[32];
++		memcpy(v, pl, MIN(plen, 31u));
++		v[MIN(plen, 31u)] = 0;
++		printf("SWEET CALL: the ADSP's voice driver: \"%s\"\n", v);
++		vc.version = v[0] >= '0' && v[0] <= '9' && v[1] == '.' && v[2] >= '0' && v[2] <= '9' ?
++		    (uint32_t)(v[0] - '0') * 10 + (uint32_t)(v[2] - '0') : 0;
++		vc_answer(d, token, 0);
+ 	} else if (opcode == 0x00010D93u && plen >= 4) {        /* memory map handle */
+ 		memcpy(w, pl, 4);
+ 		sa_handle(token, w[0]);
+@@ -3217,6 +3244,9 @@
+ static unsigned
+ sa_ms(unsigned t)
+ {
++	if (vc_need() && vc.step != VC_RUN) {
++		return 2;
++	}
+ 	if (ear_step != 0 && ear_step != EAR_HOLD) {
+ 		return 2;
+ 	}
+@@ -3376,7 +3406,7 @@
+ 	default:
+ 		sa.step = 0;
+ 		sa.ear = false;
+-		ear_hold = false;
++		ear_hold = vc_need();
+ 		break;
+ 	}
+ }
+@@ -3406,7 +3436,7 @@
+ 		                            "open device", "route", "format", "run", "play", "close stream", "close device",
+ 		                            "port stop", "clock off" };
+ 	if (sa.step == 0) {
+-		if (ear_step == EAR_HOLD && (!sa.want || sa.fails >= 3 || snd_route == 0 || ear_hp != (snd_route == 2))) {
++		if (ear_step == EAR_HOLD && !vc_need() && (!sa.want || sa.fails >= 3 || snd_route == 0 || ear_hp != (snd_route == 2))) {
+ 			ear_hold = false;               /* 0330: on, but nobody needs it any more */
+ 			sa.ear_asked = false;
+ 			return;
+@@ -3922,7 +3952,7 @@
+ 		                            "port start", "map memory", "open stream", "open device", "route", "format", "run",
+ 		                            "record", "close stream", "close device", "port stop", "clock off", "codec off",
+ 		                            "codec clock off" };
+-	bool want = mic.want || mic_cmd;
++	bool want = mic.want || mic_cmd || vc_need();
+ 	uint32_t s = mic.step;
+ 	if (s == 0) {
+ 		if (!want || !afe_go || mic.va == 0 || mic.fails != 0 || !ear_steady()) {
+@@ -4342,6 +4372,209 @@
+ 	default: break;
+ 	}
+ 	ear_go(!ok && s < EAR_OFF ? EAR_OFF : s == 8 && ear_hold ? EAR_HOLD : s + 1);
++}
++
++/*
++ * ---- 0345: the sound of phone calls ----
++ * The modem and the ADSP pass a call's voice to each other by themselves. What is missing is the way from there
++ * to the earpiece and the microphone: a "vocproc" between the two AFE ports, tied to the modem's call session.
++ * MVM (service 9) runs the call, CVS (10) is its stream, CVP (11) the vocproc. The modem decides when voice flows
++ * ("dual control"). The session's name comes from whoever asks: it depends on the modem. No tuning tables yet:
++ * the voice goes through as it is, without echo cancelling. Order as in Qualcomm's public driver (q6voice.c).
++ */
++static void
++vc_answer(const uint8_t *d, uint32_t token, uint32_t status)
++{
++	uint16_t from;
++	if (vc.step == 0 || token != VC_CMD + vc.step) {
++		return;
++	}
++	memcpy(&from, d + 6, 2);
++	if (vc.step == 2 || vc.step == 3 || vc.step == 5) {     /* a new session: its handle is the answer's port */
++		vc.ports[vc.step == 5 ? 2 : vc.step - 2] = status == 0 ? from : 0;
++	}
++	vc.status = status;
++	vc.rsp = true;
++}
++
++static void
++vc_send(uint8_t svc, uint32_t op, const void *pl, uint32_t len)
++{
++	snd_cmd(svc, op, 0, (uint16_t)vc.ports[svc - 9], VC_CMD + vc.step, pl, len);
++}
++
++static void
++vc_media(uint32_t param, uint32_t port)                 /* mono, 16 bits, 48 kHz, front centre */
++{
++	uint32_t m[12] = { 0, 0, 0, 32, 0x0001316E, param, 20, port, 1 | (16u << 16), 48000, 3, 0 };
++	vc_send(11, 0x0001133Du, m, sizeof(m));
++}
++
++static void
++vc_go(uint32_t step)
++{
++	vc.step = step;
++	vc.rsp = false;
++	vc.status = 0;
++	vc.until = sa_in_ms(1000);
++	switch (step) {
++	case 1:
++		vc.version = 0;
++		vc_send(9, 0x00011378u, NULL, 0);
++		break;
++	case 2:                                         /* the modem's call session, by its name */
++		vc_send(9, 0x000110FFu, vc.name, sizeof(vc.name));
++		break;
++	case 3:
++		vc_send(10, 0x00011140u, vc.name, sizeof(vc.name));
++		break;
++	case 4: {                                       /* the modem has a say in it */
++		uint8_t on = 1;
++		vc_send(9, 0x00011327u, &on, 1);
++		break;
++	}
++	case 5: {
++		struct { uint16_t dir, tx; uint32_t tx_top; uint16_t rx; uint32_t rx_top, profile, mode; uint16_t ec; char name[20]; }
++		__attribute__((packed)) m = { 2, MIC_PORT, 0x00010F70, EAR_PORT, 0x00010F70, 0x0001135E, 0x00010F7C, 0xffff, { 0 } };
++		vc_send(11, vc.version >= 22 ? 0x00013169u : 0x000112BFu, &m, sizeof(m));
++		break;
++	}
++	case 6: {
++		uint16_t m[2] = { 1, 1 };
++		if (vc.version >= 22) {
++			vc_send(11, 0x00013199u, m, sizeof(m));
++		} else {
++			vc.rsp = true;
++		}
++		break;
++	}
++	case 7:
++	case 8:
++		if (vc.version >= 23) {
++			vc_media(step == 7 ? 0x00013254 : 0x00013253, step == 7 ? EAR_PORT : MIC_PORT);
++		} else {
++			vc.rsp = true;
++		}
++		break;
++	case 9:
++		if (vc.version >= 22) {
++			vc_send(11, 0x00013198u, NULL, 0);
++		} else {
++			vc.rsp = true;
++		}
++		break;
++	case 10:
++		vc_send(11, 0x000100C6u, NULL, 0);
++		break;
++	case 11: {
++		uint16_t h = (uint16_t)vc.ports[2];
++		vc_send(9, 0x0001123Eu, &h, sizeof(h));
++		break;
++	}
++	case 12:
++		vc_send(9, 0x00011190u, NULL, 0);
++		break;
++	case VC_RUN:
++		break;
++	case 14:
++		if (vc.started) {
++			vc_send(9, 0x00011192u, NULL, 0);
++		} else {
++			vc.rsp = true;
++		}
++		break;
++	case 15:
++		if (vc.attached) {
++			uint16_t h = (uint16_t)vc.ports[2];
++			vc_send(9, 0x0001123Fu, &h, sizeof(h));
++		} else {
++			vc.rsp = true;
++		}
++		break;
++	case 16:
++	case 17:
++	case 18:                                        /* the sessions go: CVP, CVS, MVM */
++		if (vc.ports[18 - step] != 0) {
++			vc_send((uint8_t)(27 - step), 0x0001003Cu, NULL, 0);
++		} else {
++			vc.rsp = true;
++		}
++		break;
++	default:
++		vc.step = 0;
++		vc.asked = false;
++		break;
++	}
++}
++
++static void
++vc_tick(void)
++{
++	static const char *const what[] = { "", "version", "call session", "stream session", "modem control", "voice path",
++		                            "channels", "earpiece format", "microphone format", "commit", "enable", "attach", "start",
++		                            "running", "stop", "detach", "voice path away", "stream away", "session away" };
++	uint32_t s = vc.step;
++	if (s == 0) {
++		if (!vc.want) {
++			vc.failed = vc.asked = false;
++			if (sa.step == 0 && !sa.want && ear_step == EAR_HOLD) {
++				ear_hold = false;
++			}
++			return;
++		}
++		if (vc.failed || !afe_go) {
++			return;
++		}
++		if (ear_step == 0 && mic_steady()) {
++			if (vc.asked || !sa_setup()) {
++				printf("SWEET CALL: the earpiece's path did not come up\n");
++				vc.failed = true;
++				return;
++			}
++			vc.asked = true;
++			ear_hold = true;
++			ear_good = true;
++			ear_hp = snd_route == 2;
++			mic.fails = 0;
++			ear_go(1);
++			return;
++		}
++		if (mic.fails != 0) {
++			printf("SWEET CALL: the microphone's path did not come up\n");
++			vc.failed = true;
++			return;
++		}
++		if (ear_step == EAR_HOLD && mic.step == MIC_REC) {
++			vc.attached = vc.started = false;
++			vc.ports[0] = vc.ports[1] = vc.ports[2] = 0;
++			vc_go(1);
++		}
++		return;
++	}
++	if (s == VC_RUN) {
++		if (!vc.want) {
++			vc_go(14);
++		}
++		return;
++	}
++	if (!vc.rsp && mach_absolute_time() < vc.until) {
++		return;
++	}
++	bool ok = vc.rsp && vc.status == 0;
++	printf("SWEET CALL: %s: %s, status 0x%x, sessions %x %x %x\n", what[s], vc.rsp ? "answered" : "NO ANSWER", vc.status,
++	    vc.ports[0], vc.ports[1], vc.ports[2]);
++	if (s < VC_RUN) {
++		vc.attached |= ok && s == 11;
++		vc.started |= ok && s == 12;
++		if (!ok && s != 1) {                            /* an old driver does not know its version */
++			vc.failed = true;
++			vc_go(14);
++			return;
++		}
++	} else if (s >= 16) {
++		vc.ports[18 - s] = 0;
++	}
++	vc_go(s + 1);
+ }
+ 
+ /*
+@@ -4826,6 +5059,23 @@
+ 	} else if (strncmp(c, "route ", 6) == 0 && c[6] >= '0' && c[6] <= '2' && c[7] == 0) {     /* 0330 */
+ 		snd_route = (uint32_t)(c[6] - '0');
+ 		snprintf(out, n, "programs' sound: %s", snd_route == 2 ? "headphones" : snd_route ? "earpiece" : "speaker");
++	} else if (strncmp(c, "call on ", 8) == 0 && c[8] != 0) {       /* 0345: "call on NAME" */
++		if (vc.step != 0 || vc.want) {
++			snprintf(out, n, "on already");
++		} else {
++			bzero(vc.name, sizeof(vc.name));
++			strlcpy(vc.name, c + 8, sizeof(vc.name));
++			vc.failed = vc.asked = false;
++			mic.fails = 0;
++			vc.want = 1;
++			snprintf(out, n, "ok");
++		}
++	} else if (strcmp(c, "call off") == 0) {
++		vc.want = 0;
++		snprintf(out, n, "ok");
++	} else if (strcmp(c, "call") == 0) {
++		snprintf(out, n, "call sound: %s (step %u%s), earpiece %u, microphone %u", vc.step == VC_RUN ? "on" : vc.want ? "asked for" : "off",
++		    vc.step, vc.failed ? ", failed" : "", ear_step, mic.step);
+ 	} else if (strcmp(c, "jack") == 0) {            /* 0335 */
+ 		snprintf(out, n, "headphone jack: %s", jack_in ? "plugged in" : "empty");
+ 	} else if (strncmp(c, "hpvol ", 6) == 0 && c[6] >= '0' && c[6] <= '6' && c[7] >= '0' && c[7] <= '9' && c[8] == 0) {
