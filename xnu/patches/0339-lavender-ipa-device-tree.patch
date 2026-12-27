@@ -1,0 +1,164 @@
+lavender: IPA addresses, clock, pipes and memory map from the device tree
+
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -24,6 +24,7 @@
+ #if defined(SWEET)
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IORegistryEntry.h>
+ #include <kern/thread.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/crc.h>
+@@ -6530,42 +6531,37 @@
+ }
+ 
+ /*
+- * 0338: the IPA (v2.6L, lavender DT qcom,ipa@14780000), the block between the modem's data path and the apps
++ * 0338: the IPA (v2.6L), the block between the modem's data path and the apps
+  * side. The modem's firmware counts on the apps processor to reset it, set up the tables in its memory and send
+  * INIT_MODEM_DRIVER; without that it asserted (ipa_util.c "init_done", boot447) once the radio had been used.
+  * Register layout and order of steps after Linux; the pipes are BAM pipes (v1.7 layout) that are polled here.
+  * ipa=0 leaves all of it out.
+  */
+-#define IPA_PA              0x14780000ull
+-#define IPA_REG_PA          (IPA_PA + 0x40000)
+-#define IPA_REG_SIZE        0xF000u
+-#define IPA_BAM_PA          (IPA_PA + 0x4000)
+-#define IPA_BAM_SIZE        0x27000u
++/* 0339: where it is and how its memory is split come from the device tree (/sweet-ipa, tools/mkadt.py) */
+ #define IPA_SRAM_OFF        0x5000u
+-#define IPA_SID_AP          0x19C0
+-#define IPA_SID_UC          0x19C2
+-/* memory map, version 2.6L: shared with the modem through INIT_MODEM_DRIVER */
+-#define IPA_V4_FLT          648u
+-#define IPA_V6_FLT          744u
+-#define IPA_FLT_SIZE        88u
+-#define IPA_V4_RT           840u
+-#define IPA_V6_RT           904u
+-#define IPA_RT_SIZE         60u
+-#define IPA_MODEM_RT_HI     6u
+-#define IPA_APPS_RT         7u
+-#define IPA_MODEM_HDR       968u
+-#define IPA_MODEM_HDR_SIZE  320u
+-#define IPA_ZIP             1296u
+-#define IPA_ZIP_SIZE        512u
+-#define IPA_MODEM_MEM       1812u
+-#define IPA_MODEM_MEM_SIZE  6376u
+-#define IPA_MEM_END         8192u
++static uint64_t ipa_dt_reg[4];                  /* registers, size, BAM, size */
++static uint32_t ipa_dt_sid[4], ipa_dt_nsid, ipa_dt_clk[3], ipa_dt_pipe[4], ipa_map[15];
++#define IPA_V4_FLT          ipa_map[0]
++#define IPA_V6_FLT          ipa_map[1]
++#define IPA_FLT_SIZE        ipa_map[2]
++#define IPA_V4_RT           ipa_map[3]
++#define IPA_V6_RT           ipa_map[4]
++#define IPA_RT_SIZE         ipa_map[5]
++#define IPA_MODEM_RT_HI     ipa_map[6]          /* the modem's last route table; ours follow */
++#define IPA_APPS_RT         ipa_map[7]
++#define IPA_MODEM_HDR       ipa_map[8]
++#define IPA_MODEM_HDR_SIZE  ipa_map[9]
++#define IPA_ZIP             ipa_map[10]
++#define IPA_ZIP_SIZE        ipa_map[11]
++#define IPA_MODEM_MEM       ipa_map[12]
++#define IPA_MODEM_MEM_SIZE  ipa_map[13]
++#define IPA_MEM_END         ipa_map[14]
+ #define IPA_CANARY          0xDEADBEEFu
+ /* pipes */
+-#define IPA_EP_LAN_RX       2u
+-#define IPA_EP_CMD          3u
+-#define IPA_EP_WAN_TX       4u
+-#define IPA_EP_WAN_RX       5u
++#define IPA_EP_LAN_RX       ipa_dt_pipe[0]
++#define IPA_EP_CMD          ipa_dt_pipe[1]
++#define IPA_EP_WAN_TX       ipa_dt_pipe[2]
++#define IPA_EP_WAN_RX       ipa_dt_pipe[3]
+ /* immediate commands */
+ #define IPA_CMD_V4_FLT      3
+ #define IPA_CMD_V6_FLT      4
+@@ -6672,6 +6668,44 @@
+ 	return true;
+ }
+ 
++static uint32_t
++ipa_dt(IORegistryEntry *e, const char *name, void *out, uint32_t max)     /* bytes read */
++{
++	OSData *d = OSDynamicCast(OSData, e->getProperty(name));
++	uint32_t n = d != NULL ? d->getLength() : 0;
++	if (n == 0 || n > max) {
++		return 0;
++	}
++	memcpy(out, d->getBytesNoCopy(), n);
++	return n;
++}
++
++static bool
++ipa_from_dt(void)
++{
++	IORegistryEntry *e = IORegistryEntry::fromPath("IODeviceTree:/sweet-ipa");
++	if (e == NULL) {
++		LOG("ipa: not in the device tree");
++		return false;
++	}
++	ipa_dt_nsid = ipa_dt(e, "smmu-streams", ipa_dt_sid, sizeof(ipa_dt_sid)) / 4;
++	bool ok = ipa_dt(e, "reg", ipa_dt_reg, sizeof(ipa_dt_reg)) == sizeof(ipa_dt_reg) &&
++	    ipa_dt(e, "rpm-clock", ipa_dt_clk, sizeof(ipa_dt_clk)) == sizeof(ipa_dt_clk) &&
++	    ipa_dt(e, "pipes", ipa_dt_pipe, sizeof(ipa_dt_pipe)) == sizeof(ipa_dt_pipe) &&
++	    ipa_dt(e, "memory-map", ipa_map, sizeof(ipa_map)) == sizeof(ipa_map) && ipa_dt_nsid != 0;
++	e->release();
++	/* the tables are built in 256 bytes each (ipa_setup) */
++	ok = ok && IPA_FLT_SIZE <= 256 && IPA_RT_SIZE <= 256 && IPA_MODEM_HDR_SIZE <= 0xC00 && IPA_V4_FLT >= 8 &&
++	    IPA_MEM_END <= ipa_dt_reg[1] - IPA_SRAM_OFF;
++	for (int i = 0; i < 4; i++) {
++		ok = ok && ipa_dt_pipe[i] < 20;
++	}
++	if (!ok) {
++		LOG("ipa: device tree node incomplete");
++	}
++	return ok;
++}
++
+ static void
+ ipa_setup(void)
+ {
+@@ -6679,20 +6713,22 @@
+ 	uint64_t pa = 0, epa;
+ 	uint8_t *t;
+ 	(void)PE_parse_boot_argn("ipa", &on, sizeof(on));
+-	if (!on) {
++	if (!on || !ipa_from_dt()) {
+ 		return;
+ 	}
+-	static const uint32_t khz[2] = { 0x007a484bu, 150000 };     /* "KHz", the nominal rate */
+-	if (lavender_rpm_req("ipa clock", 0x00617069u, 0, khz, 1) != 0) {
++	uint32_t khz[2] = { 0x007a484bu, ipa_dt_clk[2] };           /* "KHz" */
++	if (lavender_rpm_req("ipa clock", ipa_dt_clk[0], ipa_dt_clk[1], khz, 1) != 0) {
+ 		LOG("ipa: RPM clock vote FAILED, block not touched");
+ 		return;
+ 	}
+-	if (!smmu_identity(IPA_SID_AP, 0, "IPA") || !smmu_identity(IPA_SID_UC, 0, "IPA uC")) {
+-		LOG("ipa: no SMMU stream, block not used");
+-		return;
+-	}
+-	ipa_reg = (volatile uint8_t *)ml_io_map(IPA_REG_PA, IPA_REG_SIZE);
+-	ipa_bam = (volatile uint8_t *)ml_io_map(IPA_BAM_PA, IPA_BAM_SIZE);
++	for (uint32_t i = 0; i < ipa_dt_nsid; i++) {
++		if (!smmu_identity(ipa_dt_sid[i], 0, "IPA")) {
++			LOG("ipa: no SMMU stream, block not used");
++			return;
++		}
++	}
++	ipa_reg = (volatile uint8_t *)ml_io_map(ipa_dt_reg[0], ipa_dt_reg[1]);
++	ipa_bam = (volatile uint8_t *)ml_io_map(ipa_dt_reg[2], ipa_dt_reg[3]);
+ 	if (ipa_reg == NULL || ipa_bam == NULL) {
+ 		LOG("ipa: map failed");
+ 		return;
+@@ -6712,7 +6748,7 @@
+ 	w32(ipa_reg, 0x5B0, 0x001FFF7F);            /* BCR: behaviour of the newer versions */
+ 
+ 	/* its memory: everything past the microcontroller's part starts at zero, with the marks Linux puts between parts */
+-	static const uint32_t mark[] = { IPA_V4_FLT - 4, IPA_V4_FLT - 8, IPA_V6_FLT - 4, IPA_V6_FLT - 8, IPA_V4_RT - 4,
++	const uint32_t mark[] = { IPA_V4_FLT - 4, IPA_V4_FLT - 8, IPA_V6_FLT - 4, IPA_V6_FLT - 8, IPA_V4_RT - 4,
+ 		IPA_V4_RT - 8, IPA_V6_RT - 4, IPA_MODEM_HDR - 4, IPA_ZIP - 4, IPA_ZIP - 8, IPA_MODEM_MEM - 4, IPA_MEM_END - 4 };
+ 	for (uint32_t o = IPA_V4_FLT - 8; o < IPA_MEM_END; o += 4) {
+ 		w32(ipa_reg, IPA_SRAM_OFF + ipa_restr + o, 0);
