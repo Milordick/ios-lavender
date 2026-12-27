@@ -8,7 +8,8 @@
 
 The ADSP takes the voice's volume only from such a table: rows of column values, then the length of the
 row's settings and the settings {module, parameter, u16 size, u16 0, value}. The volume module's value is
-16 bits (1.0 = 0x2000, at most +12 dB); --wide uses the newer 32-bit one (1.0 = 1 << 28, at most +18 dB).
+16 bits (1.0 = 0x2000, at most +12 dB); --wide uses the newer one, in hundredths of a dB
+(the ADSP has a table for it, -100 to +20 dB; more than +18 does not fit in its 32 bits).
 It looks a row up by network, both sample rates and step, so the table must have all four; the first three are
 "any" in every row.
 """
@@ -29,7 +30,8 @@ rows = b''
 for i, x in enumerate(db):
     g = 10 ** (x / 20)
     if a.wide:
-        s = struct.pack('<IIHHI', 0x112D6, 0x112D7, 4, 0, min(int(g * (1 << 28) + .5), 0x7fffffff))
+        assert -100 <= x <= 18
+        s = struct.pack('<IIHHi', 0x112D6, 0x112D7, 4, 0, round(x * 100))
     else:
         s = struct.pack('<IIHHHH', 0x10EF5, 0x10E12, 4, 0, min(int(g * 0x2000 + .5), 0x7fff), 0)
     key = [ANY] * (len(ids) - 1) + [i]
