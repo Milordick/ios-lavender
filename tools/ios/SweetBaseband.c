@@ -2,8 +2,8 @@
  * SweetBaseband: the way from iOS's CommCenter to the modem.
  *
  * CommCenter speaks QMI over a PCI link (libPCITransport). Here the modem is part of the chip and its services are
- * reached through the kernel (SweetBaseband user client, kernel 0341). This library is inserted into CommCenter by its
- * launchd job and takes the place of the two transport functions. It turns the QMUX frames of the PCI link into plain
+ * reached through the kernel (SweetBaseband user client, kernel 0341). This library is inserted into CommCenter by the
+ * kernel (0342; launchd drops DYLD_ variables) and takes the place of the transport's create function. It turns the QMUX frames of the PCI link into plain
  * QMI messages and back:
  *
  *   QMUX    01, u16 length, u8 flags, u8 service, u8 client, then the message
@@ -50,6 +50,7 @@ _Static_assert(sizeof(struct transport) == 0x58 && __builtin_offsetof(struct tra
 _Static_assert(__builtin_offsetof(struct params, read) == 0x30 && __builtin_offsetof(struct params, queue) == 0x48, "params");
 
 extern int TelephonyBasebandPCITransportCreate(struct transport *t, struct params *p);
+extern int should_boot(void) __asm__("__ZN12capabilities2bb3abm10shouldBootEv");        /* libBasebandCapabilities */
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static io_connect_t conn;
@@ -408,8 +409,16 @@ static int sweet_create(struct transport *t, struct params *p)
     return 1;
 }
 
+/* the kernel has started the modem already: Apple's manager then goes straight to "ready" ("Faking bootup") */
+static int sweet_should_boot(void)
+{
+    say("SweetBaseband: the modem runs already\n");
+    return 0;
+}
+
 __attribute__((used, section("__DATA,__interpose"))) static const struct { const void *new, *old; } interpose[] = {
     { (const void *)sweet_create, (const void *)TelephonyBasebandPCITransportCreate },
+    { (const void *)sweet_should_boot, (const void *)should_boot },
 };
 
 __attribute__((constructor)) static void loaded(void)

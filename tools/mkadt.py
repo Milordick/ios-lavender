@@ -105,7 +105,8 @@ def baseband_node():
     return node('baseband', [
         ('AAPL,phandle', u32(0x49504101)),
         ('sweet-clients', cstr('CommCenter')),          # may open SweetBaseband (kernel 0341) besides root
-        ('sweet-inserted', cstr('CommCenter')),         # takes DYLD_INSERT_LIBRARIES from its launchd job
+        ('sweet-inserted', cstr('CommCenter')),         # gets this variable from the kernel (0342): launchd drops DYLD_ ones
+        ('sweet-inserted-variable', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-SweetBaseband.dylib')),
     ])
 
 

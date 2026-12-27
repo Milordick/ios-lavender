@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Put iOS's CommCenter back into launchd's job cache, with our modem library in it.
+"""Put iOS's CommCenter back into launchd's job cache, for the modem library (SweetBaseband.c).
 
   add-commcenter-job.py IN.plist OUT.plist ROOT [off]
 
 IN and OUT are /System/Library/xpc/launchd.plist (tools/sweet-file.py get/put), ROOT is an unpacked iOS root: the
 jobs come from its LaunchDaemons. launchd starts CommCenter only if the device tree has a "baseband" node
-(tools/mkadt.py); kernel 0341 lets it take the library. "off" takes the jobs out again.
+(tools/mkadt.py); the same node names the library, which the kernel adds (0342). "off" takes the jobs out again.
 """
 import plistlib, sys
 
-LIB = '/private/var/sweet-SweetBaseband.dylib'
 JOBS = ('com.apple.CommCenter', 'com.apple.CommCenterRootHelper', 'com.apple.CommCenterMobileHelper')
 
 
@@ -28,7 +27,6 @@ def main():
         with open(root + path, 'rb') as f:
             job = plistlib.load(f)
         if name == 'com.apple.CommCenter':
-            job.setdefault('EnvironmentVariables', {})['DYLD_INSERT_LIBRARIES'] = LIB
             job['StandardOutPath'] = job['StandardErrorPath'] = '/dev/null'     # copied to the kernel log: boot-arg sweetnull
             job['ThrottleInterval'] = 30
         daemons[path] = job
