@@ -594,6 +594,11 @@ static int frame(int l, const uint8_t *q, uint32_t len)
             m = copy;
         }
     }
+    if (svc == 1 || svc == 0x1a || svc == 0x2f) {      /* data: requests only, the answers hold addresses */
+        char what[20];
+        snprintf(what, sizeof(what), "data %x/%u, asks", svc, client);
+        shape(what, m, len);
+    }
     if (svc == 5 && get16(m + 3) == 0x3c) {
         alerts_asked(client, m, len);
     }
