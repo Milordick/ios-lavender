@@ -1,0 +1,21 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0361: the Bluetooth address from the modem comes with the last byte first
+
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -6411,6 +6411,14 @@
+ 		o += 3 + tl;
+ 	}
+ 	bool zero = true;
++	uint8_t turned[6];
++	if (txn == DMS_TXN_BT && mac != NULL && maclen == 6) {
++		/* 0361: Bluetooth's order, the last byte first (seen: the maker's three bytes, as in the Wi-Fi address, at the end) */
++		for (unsigned i = 0; i < 6; i++) {
++			turned[i] = mac[5 - i];
++		}
++		mac = turned;
++	}
+ 	for (unsigned i = 0; mac != NULL && i < maclen && i < 6; i++) {
+ 		zero = zero && mac[i] == 0;
+ 	}
