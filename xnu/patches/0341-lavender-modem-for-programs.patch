@@ -34,7 +34,7 @@ lavender: the modem's services for programs, and the library that brings them to
 +iokit/Kernel/arm/SweetBaseband.cpp		optional iokitcpp
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetBaseband.cpp
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,210 @@
 +/*
 + * 0341: the modem's QMI services for programs: the baseband library put into CommCenter (tools/ios/SweetBaseband.c)
 + * and root. The messages are raw QMI (no QMUX header); client = k << 8 | service, as in TopazModem.cpp.
@@ -43,6 +43,10 @@ lavender: the modem's services for programs, and the library that brings them to
 + *              number ~0: only tells the next number
 + *   2 services struct out {service, instance, node, port} each
 + * Contents are never logged.
++ *
++ * And "AppleBaseband", the driver Apple's libTelephonyBaseband looks for: scalar methods by number (1 power, 6 power
++ * cycle, 3 the reset line, 0x16/0x17 manager state, 0x19/0x1a baseband state ...). Our modem is started and watched
++ * by TopazModem.cpp, so a value set is only kept for the matching question, and nothing here reaches the modem.
 + */
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +#include <IOKit/IOService.h>
@@ -163,22 +167,82 @@ lavender: the modem's services for programs, and the library that brings them to
 +	}
 +}
 +
++class AppleBaseband : public IOService {
++	OSDeclareDefaultStructors(AppleBaseband);
++};
++OSDefineMetaClassAndStructors(AppleBaseband, IOService);
++
++class SweetAppleBasebandUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(SweetAppleBasebandUserClient);
++	char fName[32];
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(SweetAppleBasebandUserClient, IOUserClient);
++
++bool
++SweetAppleBasebandUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	proc_selfname(fName, sizeof(fName));
++	return IOUserClient::initWithTask(owningTask, securityID, type);
++}
++
++IOReturn
++SweetAppleBasebandUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetAppleBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch *dispatch __unused, OSObject *target __unused, void *reference __unused)
++{
++	static uint64_t kept[64];
++	static uint32_t said[64];
++	if (selector >= 64) {
++		return kIOReturnUnsupported;
++	}
++	uint64_t in = args->scalarInputCount != 0 ? args->scalarInput[0] : 0;
++	if (args->scalarInputCount != 0) {
++		kept[selector] = in;
++	}
++	/* set 0x16 -> get 0x17, set 0x19 -> get 0x1a */
++	uint64_t out = selector == 0x17 || selector == 0x1a ? kept[selector - 1] : 0;
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = i == 0 ? out : 0;
++	}
++	if (said[selector] < 4) {
++		said[selector]++;
++		IOLog("AppleBaseband: %s calls %#x: in %u (%#llx), out %u (%#llx)\n", fName, selector, args->scalarInputCount, in,
++		    args->scalarOutputCount, out);
++	}
++	return kIOReturnSuccess;
++}
++
++static void
++baseband_publish(IOService *s, const char *name, const char *client)
++{
++	IOService *root = IOService::getResourceService();
++	if (s != NULL && root != NULL && s->init()) {
++		s->setProperty(kIOUserClientClassKey, client);
++		s->setName(name);
++		if (s->attach(root)) {
++			s->registerService();
++			IOLog("SweetBaseband: %s published\n", name);
++		}
++	}
++	OSSafeReleaseNULL(s);
++}
++
 +void
 +sweet_baseband_publish(void)
 +{
-+	IOService *root = IOService::getResourceService();
-+	SweetBaseband *s = root != NULL ? OSTypeAlloc(SweetBaseband) : NULL;
-+	if (s == NULL || !s->init()) {
-+		OSSafeReleaseNULL(s);
-+		return;
-+	}
-+	s->setProperty(kIOUserClientClassKey, "SweetBasebandUserClient");
-+	s->setName("SweetBaseband");
-+	if (s->attach(root)) {
-+		s->registerService();
-+		IOLog("SweetBaseband: published\n");
-+	}
-+	s->release();
++	baseband_publish(OSTypeAlloc(SweetBaseband), "SweetBaseband", "SweetBasebandUserClient");
++	baseband_publish(OSTypeAlloc(AppleBaseband), "AppleBaseband", "SweetAppleBasebandUserClient");
 +}
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 --- a/iokit/Kernel/arm/TopazModem.cpp
