@@ -215,7 +215,18 @@ lavender: pdp_ip network interfaces over the IPA (mobile data)
  #define IPA_V4_FLT          ipa_map[0]
  #define IPA_V6_FLT          ipa_map[1]
  #define IPA_FLT_SIZE        ipa_map[2]
-@@ -6688,6 +6688,7 @@
+@@ -6603,6 +6603,10 @@
+ static uint32_t ipa_restr, ipa_cl_node, ipa_cl_port;
+ static uint32_t ipa_lan_n, ipa_wrx_n;
+ static uint64_t ipa_wrx_bytes;
++static IOSimpleLock *ipa_tx_lock;
++static uint32_t ipa_tx_n, ipa_tx_full, ipa_qmap_cmds;
++extern "C" int sweet_pdp_create(uint32_t n);
++extern "C" void sweet_pdp_input(uint32_t mux, const void *d, uint32_t len);
+ 
+ static bool
+ ipa_pipe_start(struct ipa_pipe *p, uint32_t ep, uint32_t n, uint32_t bufsz, bool to_apps)
+@@ -6688,6 +6692,7 @@
  		LOG("ipa: not in the device tree");
  		return false;
  	}
@@ -223,7 +234,7 @@ lavender: pdp_ip network interfaces over the IPA (mobile data)
  	ipa_dt_nsid = ipa_dt(e, "smmu-streams", ipa_dt_sid, sizeof(ipa_dt_sid)) / 4;
  	bool ok = ipa_dt(e, "reg", ipa_dt_reg, sizeof(ipa_dt_reg)) == sizeof(ipa_dt_reg) &&
  	    ipa_dt(e, "rpm-clock", ipa_dt_clk, sizeof(ipa_dt_clk)) == sizeof(ipa_dt_clk) &&
-@@ -6812,7 +6813,11 @@
+@@ -6812,7 +6817,11 @@
  	    !ipa_pipe_start(&ipa_wtx, IPA_EP_WAN_TX, 256, 2048, false)) {
  		return;
  	}
@@ -235,14 +246,10 @@ lavender: pdp_ip network interfaces over the IPA (mobile data)
  	LOG("ipa: ready, pool used %llu KB", (unsigned long long)(pool_used >> 10));
  }
  
-@@ -6898,14 +6903,91 @@
+@@ -6898,14 +6907,87 @@
  	}
  }
  
-+static IOSimpleLock *ipa_tx_lock;
-+static uint32_t ipa_tx_n, ipa_tx_full, ipa_qmap_cmds;
-+extern "C" int sweet_pdp_create(uint32_t n);
-+extern "C" void sweet_pdp_input(uint32_t mux, const void *d, uint32_t len);
 +
 +/* 0340: one frame to the modem behind a QMAP header {pad, channel, length with pad, big-endian} */
 +static int
