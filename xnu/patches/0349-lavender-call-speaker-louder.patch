@@ -1,0 +1,41 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2543,8 +2543,8 @@
+ #define vc_spk()        (vc.step != 0 ? vc.spk : vc.want && !vc.failed && snd_route == 0)
+ #define vc_ear()        (vc.step != 0 ? !vc.spk : vc.want && !vc.failed && snd_route != 0)
+ /* 0348: the amplifier's level in calls ("call amp N"). The plug-in's bass filter and heat guard do not see this sound,
+- * so one step (3 dB) below the other sounds; the lowest one (0346, 12 dB below them) was not heard in a call. */
+-static volatile unsigned vc_amp = 3;
++ * but it is only a voice, and arrives weaker than music: levels 3 and 4 were heard, but too quiet (0349). */
++static volatile unsigned vc_amp = 6;
+ static void vc_answer(const uint8_t *d, uint32_t token, uint32_t status);
+ 
+ static void
+@@ -2747,8 +2747,10 @@
+  */
+ static const uint8_t amp_levels[][2] = {        /* 0x36: 0.25 dB steps from -16 dB; 0x3b: 3 dB steps, both nibbles */
+ 	{ 0x20, 0x11 }, { 0x2c, 0x11 }, { 0x38, 0x11 }, { 0x38, 0x22 }, { 0x38, 0x33 },
++	{ 0x38, 0x44 }, { 0x38, 0x55 },         /* 0349: for calls only; the last one is Android's */
+ };
+-#define AMP_LEVELS (sizeof(amp_levels) / sizeof(amp_levels[0]))
++#define AMP_CALL_LEVELS (sizeof(amp_levels) / sizeof(amp_levels[0]))
++#define AMP_LEVELS 5u                                   /* for programs' sound */
+ static volatile unsigned amp_level = AMP_LEVELS - 1;    /* wanted ("amp N") */
+ static unsigned amp_level_set;                          /* in the amp; only the link thread talks to it */
+ 
+@@ -5130,11 +5132,11 @@
+ 	} else if (strcmp(c, "call echo 0") == 0 || strcmp(c, "call echo 1") == 0) {    /* for the next call */
+ 		vc.cancel = c[10] == '1';
+ 		snprintf(out, n, "ok");
+-	} else if (strncmp(c, "call amp ", 9) == 0) {   /* 0348: 0 to 4, also during a call */
+-		if (c[9] >= '0' && c[9] < (char)('0' + AMP_LEVELS) && c[10] == 0) {
++	} else if (strncmp(c, "call amp ", 9) == 0) {   /* 0348: 0 to 6, also during a call */
++		if (c[9] >= '0' && c[9] < (char)('0' + AMP_CALL_LEVELS) && c[10] == 0) {
+ 			vc_amp = (unsigned)(c[9] - '0');
+ 		}
+-		snprintf(out, n, "level %u of %u in calls; the amplifier has %u", vc_amp, (unsigned)AMP_LEVELS - 1, amp_level_set);
++		snprintf(out, n, "level %u of %u in calls; the amplifier has %u", vc_amp, (unsigned)AMP_CALL_LEVELS - 1, amp_level_set);
+ 	} else if (strcmp(c, "call off") == 0) {
+ 		vc.want = 0;
+ 		snprintf(out, n, "ok");
