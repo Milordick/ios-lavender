@@ -67,6 +67,7 @@ extern size_t strlen(const char *);
 extern uint32_t IOSurfaceGetID(void *);
 extern uint32_t IOSurfaceGetSeed(void *);       /* counts the times it was written */
 extern void *IOSurfaceGetBaseAddress(void *);
+extern uint64_t IOSurfaceGetWidth(void *), IOSurfaceGetHeight(void *), IOSurfaceGetBytesPerRow(void *), IOSurfaceGetPlaneCount(void *);
 extern int IOSurfaceLock(void *, uint32_t, uint32_t *);         /* option 1: to read only */
 extern int IOSurfaceUnlock(void *, uint32_t, uint32_t *);
 extern void *malloc(size_t);
@@ -2890,12 +2891,31 @@ stencil_face(id s, uint32_t *mask)
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)surface plane:(uint64_t)plane
 {
 	SweetMetalTexture *x = [self sweetTextureWithDescriptor:d surfaceID:surface ? IOSurfaceGetID(surface) : 0 plane:plane];
+	int far = 0;
 	if (!x) {
-		return (id)0;
+		/*
+		 * Memory the GPU does not reach: a surface around a program's own
+		 * memory (WebKit's GPU process shows pages so) lies in many pieces.
+		 * The CPU has it mapped: a copy, like those for odd rows below.
+		 */
+		uint32_t f = (uint32_t)MSG(uint64_t)(d, sel_registerName("pixelFormat")), cpp = swc_texture_format(f);
+		uint64_t w = surface ? IOSurfaceGetWidth(surface) : 0, h = surface ? IOSurfaceGetHeight(surface) : 0;
+		uint64_t row = surface ? IOSurfaceGetBytesPerRow(surface) : 0;
+		if (plane || !cpp || !w || !h || w > 8192 || h > 8192 || (row & 7) || row < w * cpp || row > 65536 || IOSurfaceGetPlaneCount(surface) > 1) {
+			return (id)0;
+		}
+		x = make([SweetMetalTexture class]);
+		x->width = (uint32_t)w;
+		x->height = (uint32_t)h;
+		x->pitch = (uint32_t)row;
+		x->format = f;
+		x->type = 2;
+		x->cpp = cpp;
+		far = 1;
 	}
 	x->surface = [(id)surface retain];
-	copy_note(x, x->pitch & 63 ? "wanted" : "not needed", IOSurfaceGetSeed(surface));
-	if (x->pitch & 63) {
+	copy_note(x, far ? "wanted, out of reach" : x->pitch & 63 ? "wanted" : "not needed", IOSurfaceGetSeed(surface));
+	if (far || x->pitch & 63) {
 		SweetMetalTexture *first = 0;
 		os_unfair_lock_lock(&surf_lock);
 		for (int i = 0; i < 128 && !first; i++) {
@@ -2916,10 +2936,14 @@ stencil_face(id s, uint32_t *mask)
 		uint32_t p = (x->pitch + 63) & ~63u;
 		if (sg_buffer_new(&dev, &n, (uint64_t)p * x->height) != 0) {
 			say("SweetMetal: no memory for the copy of a surface: its rows will slant");
+			if (far) {
+				[x release];
+				return (id)0;
+			}
 			return x;
 		}
 		os_unfair_lock_lock(&surf_lock);
-		if (surf_unref(x->b.handle)) {
+		if (!far && surf_unref(x->b.handle)) {
 			sg_buffer_free(&dev, &x->b);
 		}
 		os_unfair_lock_unlock(&surf_lock);

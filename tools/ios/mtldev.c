@@ -72,6 +72,9 @@ extern int waitpid(int, int *, int);
 extern void ls_register_posters(struct sg_device *);
 extern void ls_query(struct sg_device *);
 extern void ls_rebuild(struct sg_device *);
+extern void app_list(struct sg_device *);
+extern void app_open(struct sg_device *, const char *);
+extern void gestalt_ask(struct sg_device *, const char *);
 extern void ls_register_list(struct sg_device *);
 extern void ca_test(struct sg_device *, id);        /* catest.c */
 extern void sound_test(struct sg_device *), hal_test(struct sg_device *), mic_test(struct sg_device *), receiver_test(struct sg_device *);          /* sndtest.c */
@@ -886,11 +889,13 @@ lock_test(struct sg_device *d)
  * its empty pixels were read again over what the GPU had drawn.
  */
 static void
-odd_surface_test(struct sg_device *d, id dev)
+odd_surface_test(struct sg_device *d, id dev, int far)
 {
-	enum { N = 512, ROW = N * 4 + 32, TIMES = 12 };
+	enum { N = 512, TIMES = 12 };
+	const int ROW = N * 4 + (far ? 0 : 32);
+	static char mine[N * N * 4] __attribute__((aligned(16384)));    /* far: the surface lies around this */
 	static const char *const k[] = { "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerElement", "IOSurfaceBytesPerRow", "IOSurfacePixelFormat" };
-	static const int val[] = { N, N, 4, ROW, 0x42475241 };
+	const int val[] = { N, N, 4, ROW, 0x42475241 };
 	static uint32_t row[N];
 	int bad_s = 0, bad_t = 0, made = 0;
 	uint32_t worst = N * N;
@@ -905,6 +910,13 @@ odd_surface_test(struct sg_device *d, id dev)
 		for (int i = 0; i < 5; i++) {
 			id key = ((id (*)(id, SEL, const char *))objc_msgSend)(objc_getClass("NSString"), SEL_("stringWithUTF8String:"), k[i]);
 			id num = ((id (*)(id, SEL, int))objc_msgSend)(objc_getClass("NSNumber"), SEL_("numberWithInt:"), val[i]);
+			((void (*)(id, SEL, id, id))objc_msgSend)(info, SEL_("setObject:forKey:"), num, key);
+		}
+		for (int i = 0; far && i < 2; i++) {
+			id key = ((id (*)(id, SEL, const char *))objc_msgSend)(objc_getClass("NSString"), SEL_("stringWithUTF8String:"),
+			    i ? "IOSurfaceAllocSize" : "IOSurfaceAddress");
+			id num = ((id (*)(id, SEL, uint64_t))objc_msgSend)(objc_getClass("NSNumber"), SEL_("numberWithUnsignedLongLong:"),
+			    i ? sizeof(mine) : (uint64_t)(uintptr_t)mine);
 			((void (*)(id, SEL, id, id))objc_msgSend)(info, SEL_("setObject:forKey:"), num, key);
 		}
 		void *s = IOSurfaceCreate(info);
@@ -952,8 +964,8 @@ odd_surface_test(struct sg_device *d, id dev)
 		((void (*)(id, SEL))objc_msgSend)(tex, SEL_("release"));
 		((void (*)(id, SEL))objc_msgSend)((id)s, SEL_("release"));
 	}
-	snprintf(t, sizeof(t), "mtldev: odd rows, drawn and used at once: %d made, %d + %d wrong, worst %u/%u: %s",
-	    made, bad_s, bad_t, worst, N * N, made == TIMES && !bad_s && !bad_t ? "PASS" : "FAIL");
+	snprintf(t, sizeof(t), "mtldev: %s, drawn and used at once: %d made, %d + %d wrong, worst %u/%u: %s",
+	    far ? "surface out of reach" : "odd rows", made, bad_s, bad_t, worst, N * N, made == TIMES && !bad_s && !bad_t ? "PASS" : "FAIL");
 	sg_log(d, t);
 }
 
@@ -2874,6 +2886,22 @@ main(int argc, char **argv)
 		sound_test(&d);
 		return 0;
 	}
+	if (gotext[0] == 'm' && gotext[1] == 'g') {
+		(void)sg_open(&d);
+		/* alone: what the backup asks for (MobileBackup ends the program if one is missing) */
+		gestalt_ask(&d, gotext[2] == ' ' ? gotext + 3 : "DeviceClass UniqueDeviceID SerialNumber ProductType BuildVersion ProductVersion "
+		    "DeviceColor DeviceEnclosureColor DeviceCoverGlassColor DeviceHousingColor DeviceBackingColor HWModelStr marketing-name ReleaseType");
+		return 0;
+	}
+	if (gotext[0] == 'a' && gotext[1] == 'p') {
+		(void)sg_open(&d);
+		if (gotext[2] == 'l') {
+			app_list(&d);
+		} else {
+			app_open(&d, gotext + 3);
+		}
+		return 0;
+	}
 	if (gotext[0] == 'l' && gotext[1] == 's' && gotext[2] == 'r') {
 		(void)sg_open(&d);
 		ls_register_list(&d);
@@ -2944,7 +2972,8 @@ main(int argc, char **argv)
 		if (want_air) {
 			sg_log(&d, "mtldev: compiled shader test (go file: air)");
 			surface_test(&d, dev);
-			odd_surface_test(&d, dev);
+			odd_surface_test(&d, dev, 0);
+			odd_surface_test(&d, dev, 1);
 			lock_test(&d);
 			rows_test(&d);
 			metal_blit(&d, dev);

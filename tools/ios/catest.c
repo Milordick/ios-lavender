@@ -16,6 +16,7 @@ typedef struct { double a, b, c, d, tx, ty; } Affine;
 typedef struct { uint64_t x, y, z, w, h, d; } Region;
 extern id objc_msgSend(void);
 extern id objc_getClass(const char *);
+extern const char *object_getClassName(id);
 extern SEL sel_registerName(const char *);
 extern void *dlopen(const char *, int);
 extern void *dlsym(void *, const char *);
@@ -285,6 +286,75 @@ ls_rebuild(struct sg_device *d)
 	int ok = M(signed char, int, int, int)(ws, S("_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:"), 1, 0, 0);
 	snprintf(t, sizeof(t), "lsR: %s; now %lu apps, %lu extensions", ok ? "rebuilt" : "FAILED", ls_count(ws, "allInstalledApplications"),
 	    ls_count(ws, "installedPlugins"));
+	sg_log(d, t);
+}
+
+/*
+ * Go files "apl": the apps the home screen may show, a line each; "app ID":
+ * open that app (as tapping it does), so that all of them can be tried from
+ * the PC.
+ */
+void
+app_list(struct sg_device *d)
+{
+	char t[300];
+	dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", 2);
+	id a = M(id)(M(id)(objc_getClass("LSApplicationWorkspace"), S("defaultWorkspace")), S("allInstalledApplications"));
+	unsigned long n = a ? M(unsigned long)(a, S("count")) : 0;
+	id hidden = M(id, const char *)(objc_getClass("NSString"), S("stringWithUTF8String:"), "hidden");
+	for (unsigned long i = 0; i < n; i++) {
+		id p = M(id, unsigned long)(a, S("objectAtIndex:"), i), tags = M(id)(p, S("appTags"));
+		id b = M(id)(p, S("applicationIdentifier")), nm = M(id)(p, S("localizedName"));
+		if (!b || (tags && M(signed char, id)(tags, S("containsObject:"), hidden))) {
+			continue;
+		}
+		snprintf(t, sizeof(t), "apl: %s | %s", M(const char *)(b, S("UTF8String")), nm ? M(const char *)(nm, S("UTF8String")) : "");
+		sg_log(d, t);
+	}
+}
+
+/* "mg KEY ...": does MobileGestalt answer these? The kind of the answer only: several of them name the phone. */
+void
+gestalt_ask(struct sg_device *d, const char *keys)
+{
+	char b[80], t[200];
+	id (*ask)(id, void *, int *) = (id (*)(id, void *, int *))dlsym(dlopen("/usr/lib/libMobileGestalt.dylib", 2), "MGCopyAnswerWithError");
+	while (ask && *keys) {
+		int n = 0, err = 0;
+		while (*keys && *keys <= ' ') {
+			keys++;
+		}
+		for (; *keys > ' '; keys++) {
+			if (n < 79) {
+				b[n++] = *keys;
+			}
+		}
+		b[n] = 0;
+		if (!n) {
+			break;
+		}
+		id v = ask(M(id, const char *)(objc_getClass("NSString"), S("stringWithUTF8String:"), b), 0, &err);
+		snprintf(t, sizeof(t), "mg: %s: %s, error %d", b, v ? object_getClassName(v) : "NOTHING", err);
+		sg_log(d, t);
+	}
+}
+
+void
+app_open(struct sg_device *d, const char *name)
+{
+	char b[80], t[200];
+	int n = 0;
+	while (*name == ' ') {
+		name++;
+	}
+	for (; name[n] > ' ' && n < 79; n++) {
+		b[n] = name[n];
+	}
+	b[n] = 0;
+	dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", 2);
+	id s = M(id, const char *)(objc_getClass("NSString"), S("stringWithUTF8String:"), b);
+	int ok = M(signed char, id)(M(id)(objc_getClass("LSApplicationWorkspace"), S("defaultWorkspace")), S("openApplicationWithBundleID:"), s);
+	snprintf(t, sizeof(t), "app: %s: %s", b, ok ? "opened" : "NOT opened");
 	sg_log(d, t);
 }
 

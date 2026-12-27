@@ -35,4 +35,5 @@ ld64.lld -arch arm64 -platform_version ios 16.0 16.0 -adhoc_codesign -o "$3/mtld
     "$D/libSystem.tbd" "$D/IOKit.tbd" "$D/libobjc.tbd" "$D/CoreFoundation.tbd" "$D/Metal.tbd" "$D/Foundation.tbd" "$D/IOSurface.tbd"
 # "pho" adds pictures to Photos; "ls" (register the wallpaper extensions) asks LaunchServices for a rebuild
 python3 "$D/sign-ent.py" "$3/mtldev" com.apple.lsapplicationworkspace.rebuildappdatabases \
-    com.apple.private.tcc.allow=kTCCServicePhotos,kTCCServicePhotosAdd
+    com.apple.private.tcc.allow=kTCCServicePhotos,kTCCServicePhotosAdd \
+    com.apple.springboard.launchapplications com.apple.frontboard.launchapplications
