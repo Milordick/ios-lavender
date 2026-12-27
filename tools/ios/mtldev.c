@@ -2223,6 +2223,94 @@ widget_budget_date(struct sg_device *d)
 }
 
 /*
+ * "pl": reads iOS's power log database (nothing is written): which days the log covers and which were archived. The
+ * program aggregated makes one archive for each day since the oldest entry, each a copy of the whole database.
+ */
+static void
+power_log_rows(struct sg_device *d, void *db, const char *sql, int most)
+{
+	int (*prepare)(void *, const char *, int, void **, const char **) = (int (*)(void *, const char *, int, void **, const char **))dlsym((void *)-2, "sqlite3_prepare_v2");
+	int (*step)(void *) = (int (*)(void *))dlsym((void *)-2, "sqlite3_step");
+	int (*columns)(void *) = (int (*)(void *))dlsym((void *)-2, "sqlite3_column_count");
+	const char *(*text)(void *, int) = (const char *(*)(void *, int))dlsym((void *)-2, "sqlite3_column_text");
+	void (*finalize)(void *) = (void (*)(void *))dlsym((void *)-2, "sqlite3_finalize");
+	void *q = 0;
+	char t[400];
+	int r = prepare(db, sql, -1, &q, 0);
+	if (r != 0) {
+		snprintf(t, sizeof(t), "mtldev: power log: error %d for %.200s", r, sql);
+		sg_log(d, t);
+		return;
+	}
+	for (int n = 0; n < most && (r = step(q)) == 100; n++) {
+		int at = snprintf(t, sizeof(t), "mtldev: power log:");
+		for (int c = 0; c < columns(q) && at < 330; c++) {
+			const char *v = text(q, c);
+			at += snprintf(t + at, sizeof(t) - (unsigned long)at, " | %.60s", v ? v : "-");
+		}
+		sg_log(d, t);
+	}
+	finalize(q);
+}
+
+static void
+power_log(struct sg_device *d)
+{
+	static const char *const base = "/private/var/containers/Shared/SystemGroup";
+	void *(*od)(const char *) = (void *(*)(const char *))dlsym((void *)-2, "opendir");
+	uint8_t *(*rd)(void *) = (uint8_t *(*)(void *))dlsym((void *)-2, "readdir");
+	char p[700], t[300];
+	uint8_t *e;
+	(void)dlopen("/usr/lib/libsqlite3.dylib", 2 | 8);
+	int (*sopen)(const char *, void **, int, const char *) = (int (*)(const char *, void **, int, const char *))dlsym((void *)-2, "sqlite3_open_v2");
+	int (*wait)(void *, int) = (int (*)(void *, int))dlsym((void *)-2, "sqlite3_busy_timeout");
+	void *dir = od(base);
+	snprintf(t, sizeof(t), "mtldev: power log: directory %d, sqlite %d", dir != 0, sopen != 0);
+	sg_log(d, t);
+	while (dir && sopen && (e = rd(dir)) != 0) {            /* the name begins at byte 21 */
+		snprintf(p, sizeof(p), "%s/%s/Library/BatteryLife/Archives", base, (char *)e + 21);
+		if (access(p, 0) != 0) {
+			continue;
+		}
+		void *a = od(p);
+		int n = 0;
+		while (a && (e = rd(a)) != 0) {
+			if (e[21] != '.' && n++ < 3) {
+				snprintf(t, sizeof(t), "mtldev: power log: archive file %.120s", (char *)e + 21);
+				sg_log(d, t);
+			}
+		}
+		snprintf(t, sizeof(t), "mtldev: power log: %d archive files", n);
+		sg_log(d, t);
+		snprintf(p + strlen(p) - 8, 40, "CurrentPowerlog.PLSQL");
+		void *db = 0;
+		int r = sopen(p, &db, 1, 0);
+		snprintf(t, sizeof(t), "mtldev: power log: database opens: %d", r);
+		sg_log(d, t);
+		if (r != 0) {
+			continue;
+		}
+		(void)wait(db, 5000);
+		power_log_rows(d, db, "select page_count * page_size, page_count from pragma_page_count(), pragma_page_size()", 1);
+		power_log_rows(d, db, "select name, sql from sqlite_master where type = 'table' and name like '%rchive%'", 6);
+		power_log_rows(d, db, "select 'archives', count(*), datetime(min(StartDate), 'unixepoch'), datetime(max(StartDate), 'unixepoch') from PLStorageOperator_EventPoint_Archive", 1);
+		/* the tables with entries from before 2020: how many of how many, their numbers, their dates */
+		void *q = 0;
+		int (*prepare)(void *, const char *, int, void **, const char **) = (int (*)(void *, const char *, int, void **, const char **))dlsym((void *)-2, "sqlite3_prepare_v2");
+		int (*step)(void *) = (int (*)(void *))dlsym((void *)-2, "sqlite3_step");
+		const char *(*text)(void *, int) = (const char *(*)(void *, int))dlsym((void *)-2, "sqlite3_column_text");
+		void (*finalize)(void *) = (void (*)(void *))dlsym((void *)-2, "sqlite3_finalize");
+		if (prepare(db, "select m.name from sqlite_master m where m.type = 'table' and exists (select 1 from pragma_table_info(m.name) where name = 'timestamp')", -1, &q, 0) == 0) {
+			while (step(q) == 100) {
+				snprintf(p, sizeof(p), "select substr('%.120s', 3), count(*), (select count(*) from '%.120s'), min(id), max(id), datetime(min(timestamp), 'unixepoch'), datetime(max(timestamp), 'unixepoch') from '%.120s' where timestamp < 1577836800 having count(*) > 0", text(q, 0), text(q, 0), text(q, 0));
+				power_log_rows(d, db, p, 1);
+			}
+			finalize(q);
+		}
+	}
+}
+
+/*
  * "wn": what "which network are we on" gives, as wifid asks it: the bare ioctl with its error code, the same after the
  * two clock calls and the log call that Apple's library makes before it reads the code, then the library itself.
  */
@@ -2521,6 +2609,11 @@ main(int argc, char **argv)
 	if (gotext[0] == 'w' && gotext[1] == 'n') {
 		(void)sg_open(&d);
 		wifi_network_answer(&d);
+		return 0;
+	}
+	if (gotext[0] == 'p' && gotext[1] == 'l') {
+		(void)sg_open(&d);
+		power_log(&d);
 		return 0;
 	}
 	if (gotext[0] == 'v' && gotext[1] == 't') {
