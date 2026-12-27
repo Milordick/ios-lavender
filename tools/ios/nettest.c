@@ -3,6 +3,8 @@
  *     net pdp_ip0 ADDRESS DNS      set the address, add a default route for this interface only,
  *                                  ask DNS for example.com and fetch its front page
  *     net pdp_ip0 off ADDRESS      take the address away
+ *     net relay SECS               for the PC, over the USB network: a connection to 192.168.7.2:5162 whose first
+ *                                  two bytes name a port (high byte first) goes on to that port of 127.0.0.1
  * tools/sweet-qmi.py "data on" opens the connection and writes the go file. Addresses are not logged.
  */
 #include "sgpu.h"
@@ -12,6 +14,9 @@ extern int setsockopt(int, int, int, const void *, unsigned), connect(int, const
 extern long sendto(int, const void *, unsigned long, int, const void *, unsigned);
 extern long recvfrom(int, void *, unsigned long, int, void *, unsigned *);
 extern long write(int, const void *, unsigned long);
+extern int bind(int, const void *, unsigned), listen(int, int), accept(int, void *, unsigned *);
+struct pfd { int fd; short ev, re; };
+extern int poll(struct pfd *, unsigned, int);
 extern unsigned if_nametoindex(const char *);
 extern int *__error(void);
 extern uint64_t mach_absolute_time(void);
@@ -82,6 +87,90 @@ bound(int type, unsigned idx)           /* a socket on this interface only, 10 s
 	return s;
 }
 
+static void
+relay(struct sg_device *d, unsigned secs)
+{
+	enum { PAIRS = 16 };
+	static uint8_t b[16384];
+	struct pfd p[1 + 2 * PAIRS];                    /* 0 listens; then the PC's end and the phone's, by turns */
+	struct sin me = sin(ip4("192.168.7.2"), 5162);
+	uint64_t end = mach_absolute_time() + secs * 24000000ull;
+	int one = 1, l = socket(2, 1, 0);
+	char t[120];
+	setsockopt(l, 0xffff, 4, &one, 4);              /* SO_REUSEADDR */
+	int e = bind(l, &me, sizeof(me)) || listen(l, 8) ? *__error() : 0;
+	snprintf(t, sizeof(t), "net: relay for %u s: errno %d", secs, e);
+	sg_log(d, t);
+	for (int i = 0; i < 1 + 2 * PAIRS; i++) {
+		p[i].fd = i ? -1 : l;
+		p[i].ev = 1;
+	}
+	while (e == 0 && mach_absolute_time() < end) {
+		if (poll(p, 1 + 2 * PAIRS, 500) <= 0) {
+			continue;
+		}
+		for (int i = 1; i < 1 + 2 * PAIRS; i++) {
+			int o = i & 1 ? i + 1 : i - 1;
+			if (p[i].fd < 0 || p[i].re == 0) {
+				continue;
+			}
+			long n;
+			if (p[o].fd < 0) {                      /* new: the port, then our side of it */
+				uint8_t w[2];
+				n = recvfrom(p[i].fd, w, 2, 0, 0, 0);
+				struct sin to = sin(ip4("127.0.0.1"), (unsigned)(w[0] << 8 | w[1]));
+				int s = n == 2 ? socket(2, 1, 0) : -1;
+				if (s >= 0 && connect(s, &to, sizeof(to)) == 0) {
+					setsockopt(s, 0xffff, 0x1022, &one, 4);         /* SO_NOSIGPIPE */
+					p[o].fd = s;
+					p[o].re = 0;
+					continue;
+				}
+				if (s >= 0) {
+					close(s);
+				}
+				n = 0;
+			} else {
+				n = recvfrom(p[i].fd, b, sizeof(b), 0, 0, 0);
+				for (long k = 0; n > 0 && k < n;) {
+					long m = write(p[o].fd, b + k, (unsigned long)(n - k));
+					if (m <= 0) {
+						n = 0;
+					} else {
+						k += m;
+					}
+				}
+			}
+			if (n <= 0) {
+				close(p[i].fd);
+				if (p[o].fd >= 0) {
+					close(p[o].fd);
+				}
+				p[i].fd = p[o].fd = -1;
+				p[o].re = 0;
+			}
+		}
+		if (p[0].re) {
+			int c = accept(l, 0, 0), i = 1;
+			while (i < 1 + 2 * PAIRS && p[i].fd >= 0) {
+				i += 2;
+			}
+			if (c >= 0 && i < 1 + 2 * PAIRS) {
+				setsockopt(c, 0xffff, 0x1022, &one, 4);
+				p[i].fd = c;
+			} else if (c >= 0) {
+				close(c);
+			}
+		}
+	}
+	for (int i = 0; i < 1 + 2 * PAIRS; i++) {
+		if (p[i].fd >= 0) {
+			close(p[i].fd);
+		}
+	}
+	sg_log(d, "net: relay over");
+}
+
 void
 net_test(struct sg_device *d, const char *go)
 {
@@ -90,6 +179,14 @@ net_test(struct sg_device *d, const char *go)
 	static uint8_t r[2048];
 	char ifn[16], a[24], b[24], t[200];
 	word(word(word(go, ifn, sizeof(ifn)), a, sizeof(a)), b, sizeof(b));
+	if (ifn[0] == 'r') {
+		unsigned n = 0;
+		for (const char *c = a; *c >= '0' && *c <= '9'; c++) {
+			n = n * 10 + (unsigned)(*c - '0');
+		}
+		relay(d, n ? n : 60);
+		return;
+	}
 	unsigned idx = if_nametoindex(ifn);
 	int s = socket(2, 2, 0);
 	if (idx == 0 || s < 0) {
