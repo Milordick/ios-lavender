@@ -100,6 +100,15 @@ def ipa_node():
     ])
 
 
+def baseband_node():
+    """There is a modem: launchd starts CommCenter for a node of this name (_LimitLoadToDeviceTree)."""
+    return node('baseband', [
+        ('AAPL,phandle', u32(0x49504101)),
+        ('sweet-clients', cstr('CommCenter')),          # may open SweetBaseband (kernel 0341) besides root
+        ('sweet-inserted', cstr('CommCenter')),         # takes DYLD_INSERT_LIBRARIES from its launchd job
+    ])
+
+
 def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     phys_base, mem_size = ((MID_PHYS_BASE, MID_MEM_SIZE) if midmem else
@@ -257,7 +266,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
 
     # lavender: the IPA between the modem and the network (kernel 0339). Addresses, streams and
     # clock as in the phone's own FDT (qcom,ipa@14780000); pipes and memory map are those of IPA v2.6L.
-    ipa = ipa_node()
+    ipa, baseband = ipa_node(), baseband_node()
 
     # pmap_compute_max_asids requires the node even when no overrides are set.
     # An absent pmap-max-asids property selects XNU's own MAX_ASIDS default.
@@ -295,7 +304,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa] if lavender else [] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband] if lavender else [] if qemu else [ufs]))
 
 
 if __name__ == '__main__':

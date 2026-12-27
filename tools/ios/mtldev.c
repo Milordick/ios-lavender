@@ -2225,7 +2225,7 @@ static int
 supervise(int again)
 {
 	struct sg_device d;
-	static char text[16];
+	static char text[80];
 	(void)sg_open(&d);
 	if (!again) {
 		/* every boot: the wallpaper extensions' registration does not survive one, and SpringBoard aborts without it */
@@ -2297,7 +2297,7 @@ main(int argc, char **argv)
 	 * Boot 280: the phone froze in the texture test (the whole SoC, no USB):
 	 * it runs last, and only when the go file says "tex".
 	 */
-	char gotext[16] = "";
+	char gotext[80] = "";
 	for (unsigned i = 0; i < sizeof(gotext) - 1 && argv[2][i]; i++) {
 		gotext[i] = argv[2][i];
 	}

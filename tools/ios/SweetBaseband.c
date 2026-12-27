@@ -1,0 +1,418 @@
+/*
+ * SweetBaseband: the way from iOS's CommCenter to the modem.
+ *
+ * CommCenter speaks QMI over a PCI link (libPCITransport). Here the modem is part of the chip and its services are
+ * reached through the kernel (SweetBaseband user client, kernel 0341). This library is inserted into CommCenter by its
+ * launchd job and takes the place of the two transport functions. It turns the QMUX frames of the PCI link into plain
+ * QMI messages and back:
+ *
+ *   QMUX    01, u16 length, u8 flags, u8 service, u8 client, then the message
+ *   kernel  client = k << 8 | service, then the message; k is the QMUX client number here
+ *
+ * Service 0 (QMUX control: client numbers, versions) does not exist in this modem and is answered here.
+ *
+ * Texts and calls go out only if /private/var/sweet-radio-send exists: iOS sends texts of its own accord (to register
+ * the number with Apple), and those can cost money. Contents and numbers are never logged.
+ */
+#include <IOKit/IOKitLib.h>
+#include <Block.h>
+#include <dispatch/dispatch.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define SEND_OK     "/private/var/sweet-radio-send"
+#define MAX_MSG     8192
+#define LINKS       8
+
+typedef void (*done_fn)(void *buf);
+struct transport {                              /* 0x58 bytes, filled in by ...Create */
+    int (*write)(struct transport *t, const void *buf, uint32_t len, uint32_t *done, uint32_t n, uint32_t ms, done_fn cb);
+    void *unused[5];
+    int (*free)(struct transport *t);           /* +0x30 */
+    void *unused2[3];
+    uint64_t link;                              /* +0x50 */
+};
+struct params {
+    uint32_t interface;                         /* +0x00 */
+    uint8_t unused[0x2c];
+    void (^read)(int status, void *data, uint32_t len);     /* +0x30, frees data */
+    void (^error)(int status);                  /* +0x38 */
+    void *unused2;
+    dispatch_queue_t queue;                     /* +0x48 */
+    uint32_t extra;
+};
+_Static_assert(sizeof(struct transport) == 0x58 && __builtin_offsetof(struct transport, free) == 0x30, "transport");
+_Static_assert(__builtin_offsetof(struct params, read) == 0x30 && __builtin_offsetof(struct params, queue) == 0x48, "params");
+
+extern int TelephonyBasebandPCITransportCreate(struct transport *t, struct params *p);
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static io_connect_t conn;
+static struct link {
+    int used, muxed;
+    uint32_t interface;
+    uint16_t channel;                           /* of the 0xBEEF framing, if the router uses it */
+    void (^read)(int, void *, uint32_t);
+    dispatch_queue_t queue;
+} links[LINKS];
+static int8_t owner[256][16];                   /* service, k -> link + 1 */
+
+static void say(const char *f, ...)
+{
+    char line[256];
+    va_list a;
+    va_start(a, f);
+    int n = vsnprintf(line, sizeof(line), f, a);
+    va_end(a);
+    if (n > 0) {
+        write(2, line, n < (int)sizeof(line) ? (size_t)n : sizeof(line) - 1);
+    }
+}
+
+static uint16_t get16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+
+/* a message for CommCenter, in a QMUX frame; the lock is held */
+static void deliver(int l, uint8_t svc, uint8_t client, const uint8_t *m, uint32_t len)
+{
+    struct link *k = &links[l];
+    uint32_t mux = k->muxed ? 8 : 0, total = mux + 6 + len + (k->muxed ? 1 : 0);
+    uint8_t *b = malloc(total);
+    if (!k->used || b == NULL) {
+        free(b);
+        return;
+    }
+    if (mux) {
+        put16(b, 0xbeef);
+        put16(b + 2, k->channel);
+        put16(b + 4, 6 + len);
+        put16(b + 6, 0);
+        b[total - 1] = 0xa5;
+    }
+    uint8_t *q = b + mux;
+    q[0] = 1;
+    put16(q + 1, 5 + len);
+    q[3] = 0x80;
+    q[4] = svc;
+    q[5] = client;
+    memcpy(q + 6, m, len);
+    void (^read)(int, void *, uint32_t) = k->read;
+    dispatch_async(k->queue, ^{ read(0, b, total); });
+}
+
+static int kernel_send(uint32_t client, const void *m, uint32_t len)
+{
+    uint64_t c = client;
+    kern_return_t e = kIOReturnNoSpace;
+    for (int i = 0; i < 50 && e == kIOReturnNoSpace; i++) {
+        e = IOConnectCallMethod(conn, 0, &c, 1, m, len, NULL, NULL, NULL, NULL);
+        if (e == kIOReturnNoSpace) {
+            usleep(2000);
+        }
+    }
+    if (e) {
+        say("SweetBaseband: service %#x: send failed: %#x\n", client & 0xff, e);
+    }
+    return e == 0;
+}
+
+/* QMUX control; the lock is held */
+static void control(int l, uint8_t client, const uint8_t *m, uint32_t len)
+{
+    uint8_t r[1024] = { 1, 0 };                 /* a response */
+    uint32_t n = 6, err = 0;
+    if (len < 6) {
+        return;
+    }
+    uint16_t msg = get16(m + 2);
+    const uint8_t *v = NULL;                    /* TLV 1 */
+    uint32_t vl = 0;
+    for (uint32_t i = 6; i + 3 <= len; i += 3 + get16(m + i + 1)) {
+        if (m[i] == 1 && i + 3 + get16(m + i + 1) <= len) {
+            v = m + i + 3;
+            vl = get16(m + i + 1);
+        }
+    }
+    r[1] = m[1];
+    put16(r + 2, msg);
+    n += 7;                                     /* room for the result */
+    switch (msg) {
+    case 0x21: {                                /* versions: major, minor = the two bytes of the instance */
+        uint32_t s[4 * 64];
+        size_t size = sizeof(s);
+        uint32_t count = 0, at = n;
+        if (IOConnectCallMethod(conn, 2, NULL, 0, NULL, 0, NULL, NULL, s, &size) != 0) {
+            size = 0;
+        }
+        n += 4;
+        for (uint32_t i = 0; i < size / 16; i++) {
+            if (s[4 * i] == 0 || s[4 * i] > 0xff || n + 5 > sizeof(r)) {
+                continue;
+            }
+            r[n] = (uint8_t)s[4 * i];
+            put16(r + n + 1, s[4 * i + 1] & 0xff);
+            put16(r + n + 3, s[4 * i + 1] >> 8 & 0xff);
+            n += 5;
+            count++;
+        }
+        r[at] = 1;
+        put16(r + at + 1, n - at - 3);
+        r[at + 3] = (uint8_t)count;
+        break;
+    }
+    case 0x22: {                                /* a client number */
+        int k = 15;
+        if (vl < 1) {
+            err = 0x11;
+            break;
+        }
+        while (k > 0 && owner[v[0]][k]) {
+            k--;
+        }
+        if (k == 0) {
+            err = 5;                            /* client ids exhausted */
+            break;
+        }
+        owner[v[0]][k] = (int8_t)(l + 1);
+        r[n] = 1;
+        put16(r + n + 1, 2);
+        r[n + 3] = v[0];
+        r[n + 4] = (uint8_t)k;
+        n += 5;
+        say("SweetBaseband: interface %u: service %#x client %d\n", links[l].interface, v[0], k);
+        break;
+    }
+    case 0x23:                                  /* it goes back */
+        if (vl < 2 || v[1] > 15 || owner[v[0]][v[1]] != l + 1) {
+            err = 0x29;                         /* invalid client id */
+            break;
+        }
+        owner[v[0]][v[1]] = 0;
+        kernel_send((uint32_t)v[1] << 8 | v[0], NULL, 0);
+        r[n] = 1;
+        put16(r + n + 1, 2);
+        r[n + 3] = v[0];
+        r[n + 4] = v[1];
+        n += 5;
+        break;
+    case 0x27:                                  /* sync: a new start */
+        for (int s = 0; s < 256; s++) {
+            for (int k = 1; k < 16; k++) {
+                if (owner[s][k] == l + 1) {
+                    owner[s][k] = 0;
+                    kernel_send((uint32_t)k << 8 | (uint32_t)s, NULL, 0);
+                }
+            }
+        }
+        break;
+    default:
+        say("SweetBaseband: control message %#x: answered as done\n", msg);
+        break;
+    }
+    r[6] = 2;
+    put16(r + 7, 4);
+    put16(r + 9, err ? 1 : 0);
+    put16(r + 11, err);
+    put16(r + 4, n - 6);
+    deliver(l, 0, client, r, n);
+}
+
+/* may this go out? texts: raw send, send from memory; calls: dial */
+static int held_back(uint8_t svc, const uint8_t *m, uint32_t len)
+{
+    uint16_t msg = len >= 7 ? get16(m + 3) : 0;
+    return ((svc == 5 && (msg == 0x20 || msg == 0x42 || msg == 0x37)) || (svc == 9 && msg == 0x20)) && access(SEND_OK, F_OK) != 0;
+}
+
+static int frame(int l, const uint8_t *q, uint32_t len)
+{
+    if (len < 6 || q[0] != 1 || (uint32_t)get16(q + 1) + 1 > len) {
+        say("SweetBaseband: not a QMUX frame, %u bytes, first %#x\n", len, len ? q[0] : 0);
+        return 0;
+    }
+    uint8_t svc = q[4], client = q[5];
+    const uint8_t *m = q + 6;
+    len = (uint32_t)get16(q + 1) - 5;
+    if (svc == 0) {
+        control(l, client, m, len);
+        return 1;
+    }
+    if (client > 15 || owner[svc][client] != l + 1 || len < 7) {
+        say("SweetBaseband: service %#x: client %u is not known\n", svc, client);
+        return 0;
+    }
+    if (held_back(svc, m, len)) {
+        uint8_t r[14] = { 2, m[1], m[2], m[3], m[4], 7, 0, 2, 4, 0, 1, 0, 0x52, 0 };    /* access denied */
+        say("SweetBaseband: a %s was held back (no %s)\n", svc == 5 ? "text" : "call", SEND_OK);
+        deliver(l, svc, client, r, sizeof(r));
+        return 1;
+    }
+    return kernel_send((uint32_t)client << 8 | svc, m, len);
+}
+
+static int sweet_write(struct transport *t, const void *buf, uint32_t len, uint32_t *done, uint32_t n, uint32_t ms, done_fn cb)
+{
+    const uint8_t *p = buf;
+    int l = (int)t->link, ok = 0;
+    (void)n;
+    (void)ms;
+    pthread_mutex_lock(&lock);
+    if (l >= 0 && l < LINKS && links[l].used) {
+        if (len > 9 && get16(p) == 0xbeef && (uint32_t)get16(p + 4) + 9 <= len) {
+            links[l].muxed = 1;
+            links[l].channel = get16(p + 2);
+            ok = frame(l, p + 8, get16(p + 4));
+        } else {
+            ok = frame(l, p, len);
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    if (done != NULL) {
+        *done = ok ? len : 0;
+    }
+    if (cb != NULL) {
+        cb((void *)(uintptr_t)buf);             /* the router's own release of the buffer */
+    }
+    return ok;
+}
+
+static int sweet_free(struct transport *t)
+{
+    int l = (int)t->link;
+    pthread_mutex_lock(&lock);
+    if (l >= 0 && l < LINKS && links[l].used) {
+        say("SweetBaseband: interface %u closed\n", links[l].interface);
+        for (int s = 0; s < 256; s++) {
+            for (int k = 1; k < 16; k++) {
+                if (owner[s][k] == l + 1) {
+                    owner[s][k] = 0;
+                    kernel_send((uint32_t)k << 8 | (uint32_t)s, NULL, 0);
+                }
+            }
+        }
+        links[l].used = 0;
+        Block_release(links[l].read);
+        dispatch_release(links[l].queue);
+    }
+    pthread_mutex_unlock(&lock);
+    return 1;
+}
+
+static void *reader(void *arg)
+{
+    static uint8_t m[MAX_MSG];
+    uint64_t in[3] = { ~0u, 0, 0 }, out[4];
+    uint32_t outs = 4;
+    size_t size = sizeof(m);
+    (void)arg;
+    pthread_setname_np("SweetBaseband");
+    /* only what comes from now on */
+    uint32_t seq = IOConnectCallMethod(conn, 1, in, 3, NULL, 0, out, &outs, m, &size) == 0 ? (uint32_t)out[1] : 0;
+    for (;;) {
+        in[0] = seq;
+        in[1] = 0;
+        in[2] = 5000;
+        outs = 4;
+        size = 4096;                            /* larger answers would need a memory descriptor in the kernel */
+        kern_return_t e = IOConnectCallMethod(conn, 1, in, 3, NULL, 0, out, &outs, m, &size);
+        if (e != 0) {
+            say("SweetBaseband: receive: %#x\n", e);
+            sleep(1);
+            continue;
+        }
+        uint32_t total = (uint32_t)out[3], have = (uint32_t)size;
+        if (out[0] >= out[1] || total == 0) {
+            continue;                           /* nothing yet */
+        }
+        while (have != 0 && have < total && total <= sizeof(m)) {
+            in[0] = out[0];
+            in[1] = have;
+            in[2] = 0;
+            outs = 4;
+            size = total - have > 4096 ? 4096 : total - have;
+            if (IOConnectCallMethod(conn, 1, in, 3, NULL, 0, out, &outs, m + have, &size) != 0 || size == 0 || out[0] != in[0]) {
+                break;
+            }
+            have += (uint32_t)size;
+        }
+        if ((uint32_t)out[0] != seq) {
+            say("SweetBaseband: %u messages lost\n", (uint32_t)out[0] - seq);
+        }
+        seq = (uint32_t)out[0] + 1;
+        uint32_t svc = out[2] & 0xff, k = out[2] >> 8 & 0xf;
+        if (have != total) {
+            say("SweetBaseband: service %#x: a message of %u bytes was cut\n", svc, total);
+            continue;
+        }
+        pthread_mutex_lock(&lock);
+        if (k != 0 && owner[svc][k]) {
+            deliver(owner[svc][k] - 1, (uint8_t)svc, (uint8_t)k, m, total);
+        }
+        pthread_mutex_unlock(&lock);
+    }
+    return NULL;
+}
+
+static int open_kernel(void)
+{
+    pthread_t th;
+    if (conn != 0) {
+        return 1;
+    }
+    io_service_t s = IOServiceGetMatchingService(0, IOServiceMatching("SweetBaseband"));
+    kern_return_t e = s ? IOServiceOpen(s, mach_task_self(), 0, &conn) : kIOReturnNotFound;
+    if (s) {
+        IOObjectRelease(s);
+    }
+    if (e != 0) {
+        conn = 0;
+        say("SweetBaseband: no kernel service: %#x\n", e);
+        return 0;
+    }
+    pthread_create(&th, NULL, reader, NULL);
+    pthread_detach(th);
+    return 1;
+}
+
+static int sweet_create(struct transport *t, struct params *p)
+{
+    int l = 0;
+    if (t == NULL || p == NULL || p->read == NULL) {
+        return 0;
+    }
+    memset(t, 0, sizeof(*t));
+    pthread_mutex_lock(&lock);
+    while (l < LINKS && links[l].used) {
+        l++;
+    }
+    if (l == LINKS || !open_kernel()) {
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
+    memset(&links[l], 0, sizeof(links[l]));
+    links[l].interface = p->interface;
+    links[l].read = Block_copy(p->read);
+    /* in order, one at a time, also when the given queue is a concurrent one */
+    links[l].queue = dispatch_queue_create_with_target("SweetBaseband", DISPATCH_QUEUE_SERIAL, p->queue);
+    links[l].used = 1;
+    t->write = sweet_write;
+    t->free = sweet_free;
+    t->link = (uint64_t)l;
+    pthread_mutex_unlock(&lock);
+    say("SweetBaseband: interface %u open\n", p->interface);
+    return 1;
+}
+
+__attribute__((used, section("__DATA,__interpose"))) static const struct { const void *new, *old; } interpose[] = {
+    { (const void *)sweet_create, (const void *)TelephonyBasebandPCITransportCreate },
+};
+
+__attribute__((constructor)) static void loaded(void)
+{
+    say("SweetBaseband: loaded\n");
+}

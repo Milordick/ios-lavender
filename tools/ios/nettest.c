@@ -107,12 +107,22 @@ net_test(struct sg_device *d, const char *go)
 		close(s);
 		return;
 	}
+	struct { char name[16]; int16_t flags; uint8_t rest[14]; } fl = { { 0 }, 0, { 0 } };
+	for (int i = 0; i < 16; i++) {
+		fl.name[i] = ifn[i];
+	}
+	int f = ioctl(s, 0xc0206911UL, &fl);            /* SIOCGIFFLAGS */
+	fl.flags |= 1;
+	f = f ? f : ioctl(s, 0x80206910UL, &fl);        /* SIOCSIFFLAGS: up (iOS's configd does this for its own) */
+	snprintf(t, sizeof(t), "net: %s up: %s (errno %d)", ifn, f ? "FAIL" : "PASS", f ? *__error() : 0);
+	sg_log(d, t);
 	uint32_t me = ip4(a), dns = ip4(b);
 	struct aliasreq al = { { 0 }, sin(me, 0), sin(me, 0), sin(0xffffffff, 0) };
 	for (int i = 0; i < 16; i++) {
 		al.name[i] = ifn[i];
 	}
 	int e = me && dns ? ioctl(s, SIOCAIFADDR, &al) : -1;
+	e = e && me && dns && *__error() == 17 ? 0 : e;         /* it has it already */
 	snprintf(t, sizeof(t), "net: %s index %u address set: %s (errno %d)", ifn, idx, e ? "FAIL" : "PASS", e ? *__error() : 0);
 	sg_log(d, t);
 	close(s);
