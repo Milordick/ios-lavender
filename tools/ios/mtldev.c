@@ -2294,6 +2294,15 @@ power_log(struct sg_device *d)
 		power_log_rows(d, db, "select page_count * page_size, page_count from pragma_page_count(), pragma_page_size()", 1);
 		power_log_rows(d, db, "select name, sql from sqlite_master where type = 'table' and name like '%rchive%'", 6);
 		power_log_rows(d, db, "select 'archives', count(*), datetime(min(StartDate), 'unixepoch'), datetime(max(StartDate), 'unixepoch') from PLStorageOperator_EventPoint_Archive", 1);
+		/* the log's start is the older one of these two tables' first entries (PLFileStats logStartDate) */
+		power_log_rows(d, db, "select 'battery', count(*), datetime(min(timestamp), 'unixepoch'), datetime(max(timestamp), 'unixepoch') from PLBatteryAgent_EventBackward_Battery", 1);
+		power_log_rows(d, db, "select 'network', count(*), datetime(min(timestamp), 'unixepoch'), datetime(max(timestamp), 'unixepoch') from PLNetworkAgent_EventBackward_CumulativeNetworkUsage", 1);
+		snprintf(p + strlen(p) - 21, 40, "sweet-old-powerlog.PLSQL");
+		void *before = 0;
+		if (access(p, 0) == 0 && sopen(p, &before, 1, 0) == 0) {
+			power_log_rows(d, before, "select 'set aside: battery', count(*), datetime(min(timestamp), 'unixepoch'), datetime(max(timestamp), 'unixepoch') from PLBatteryAgent_EventBackward_Battery", 1);
+			power_log_rows(d, before, "select 'set aside: network', count(*), datetime(min(timestamp), 'unixepoch'), datetime(max(timestamp), 'unixepoch') from PLNetworkAgent_EventBackward_CumulativeNetworkUsage", 1);
+		}
 		/* the tables with entries from before 2020: how many of how many, their numbers, their dates */
 		void *q = 0;
 		int (*prepare)(void *, const char *, int, void **, const char **) = (int (*)(void *, const char *, int, void **, const char **))dlsym((void *)-2, "sqlite3_prepare_v2");
