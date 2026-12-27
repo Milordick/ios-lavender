@@ -2311,6 +2311,64 @@ power_log(struct sg_device *d)
 }
 
 /*
+ * "pw": moves a power log with entries from before 2020 (a start with a wrong clock) aside, in the same folder, and stops
+ * aggregated, which then begins a new one. Nothing is deleted; it does nothing if an earlier one was already set aside.
+ */
+static void
+power_log_aside(struct sg_device *d)
+{
+	static const char *const base = "/private/var/containers/Shared/SystemGroup", *const ends[3] = { "", "-wal", "-shm" };
+	static int pids[2048];
+	void *(*od)(const char *) = (void *(*)(const char *))dlsym((void *)-2, "opendir");
+	uint8_t *(*rd)(void *) = (uint8_t *(*)(void *))dlsym((void *)-2, "readdir");
+	(void)dlopen("/usr/lib/libsqlite3.dylib", 2 | 8);
+	int (*sopen)(const char *, void **, int, const char *) = (int (*)(const char *, void **, int, const char *))dlsym((void *)-2, "sqlite3_open_v2");
+	int (*sclose)(void *) = (int (*)(void *))dlsym((void *)-2, "sqlite3_close");
+	int (*wait)(void *, int) = (int (*)(void *, int))dlsym((void *)-2, "sqlite3_busy_timeout");
+	int (*prepare)(void *, const char *, int, void **, const char **) = (int (*)(void *, const char *, int, void **, const char **))dlsym((void *)-2, "sqlite3_prepare_v2");
+	int (*step)(void *) = (int (*)(void *))dlsym((void *)-2, "sqlite3_step");
+	int (*number)(void *, int) = (int (*)(void *, int))dlsym((void *)-2, "sqlite3_column_int");
+	void (*finalize)(void *) = (void (*)(void *))dlsym((void *)-2, "sqlite3_finalize");
+	char p[400], from[440], to[440], name[64], t[200];
+	uint8_t *e;
+	void *dir = od(base);
+	while (dir && sopen && (e = rd(dir)) != 0) {
+		snprintf(p, sizeof(p), "%s/%s/Library/BatteryLife/", base, (char *)e + 21);
+		snprintf(from, sizeof(from), "%sCurrentPowerlog.PLSQL", p);
+		snprintf(to, sizeof(to), "%ssweet-old-powerlog.PLSQL", p);
+		if (access(from, 0) != 0) {
+			continue;
+		}
+		void *db = 0, *q = 0;
+		int old = -1, moved[3] = { -1, -1, -1 }, k = -1;
+		if (sopen(from, &db, 1, 0) == 0) {
+			(void)wait(db, 5000);
+			if (prepare(db, "select count(*) from PLStorageOperator_EventPoint_Archive where StartDate < 1577836800", -1, &q, 0) == 0) {
+				old = step(q) == 100 ? number(q, 0) : -1;
+				finalize(q);
+			}
+			(void)sclose(db);
+		}
+		int there = access(to, 0) == 0;
+		if (old > 0 && !there && CFAbsoluteTimeGetCurrent() > 599529600.0) {
+			for (int i = 0; i < 3; i++) {
+				snprintf(from, sizeof(from), "%sCurrentPowerlog.PLSQL%s", p, ends[i]);
+				snprintf(to, sizeof(to), "%ssweet-old-powerlog.PLSQL%s", p, ends[i]);
+				moved[i] = rename(from, to);
+			}
+			int n = moved[0] == 0 ? proc_listallpids(pids, sizeof(pids)) : 0;
+			for (int i = 0; i < n && i < 2048; i++) {
+				if (proc_name(pids[i], name, sizeof(name)) > 0 && strcmp(name, "aggregated") == 0) {
+					k = kill(pids[i], 9);
+				}
+			}
+		}
+		snprintf(t, sizeof(t), "mtldev: power log: %d archives from before 2020, set aside before: %d; moved %d %d %d; aggregated stopped: %d", old, there, moved[0], moved[1], moved[2], k);
+		sg_log(d, t);
+	}
+}
+
+/*
  * "wn": what "which network are we on" gives, as wifid asks it: the bare ioctl with its error code, the same after the
  * two clock calls and the log call that Apple's library makes before it reads the code, then the library itself.
  */
@@ -2609,6 +2667,11 @@ main(int argc, char **argv)
 	if (gotext[0] == 'w' && gotext[1] == 'n') {
 		(void)sg_open(&d);
 		wifi_network_answer(&d);
+		return 0;
+	}
+	if (gotext[0] == 'p' && gotext[1] == 'w') {
+		(void)sg_open(&d);
+		power_log_aside(&d);
 		return 0;
 	}
 	if (gotext[0] == 'p' && gotext[1] == 'l') {
