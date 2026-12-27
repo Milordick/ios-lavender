@@ -66,7 +66,7 @@ diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
 +	}
 +	proc_t t = proc_find((int)a[1]);
 +	bool confined = sweet_confined(t);
-+	if (t != PROC_NULL) {
++	if (t != NULL) {
 +		proc_rele(t);
 +	}
 +	if (!confined) {
