@@ -430,7 +430,7 @@ static int modem_has(uint8_t svc)
  * opened (service 0x2f) and with a packet format (0x1a: raw IP, QMAP both ways) before any channel is bound. That
  * is done once, by a client of our own; bindings that come earlier wait for it.
  */
-#define OURS 15u                                /* our client number in those two services */
+#define OURS 15u                                /* our client number in those two services, and for the SIM (0xb) */
 static const uint8_t data_port[8] = { 4, 0, 0, 0, 1, 0, 0, 0 };       /* embedded, interface 1 */
 static struct { uint32_t len; uint8_t client, m[64]; } binds[16];
 static int binds_n, data_ready;
@@ -487,6 +487,105 @@ static void *data_setup(void *arg)
         (void)kernel_send((uint32_t)binds[i].client << 8 | 1, binds[i].m, binds[i].len);
     }
     pthread_mutex_unlock(&lock);
+    return NULL;
+}
+
+/*
+ * After a start the modem has no primary SIM, and iOS does not choose one: on an iPhone the only slot is it. So this
+ * does: the first application for a phone network (SIM or USIM) on any card, found in the card status. Looked at
+ * again whenever the modem says that there is none.
+ */
+static uint8_t sim_reply[1024];
+static uint32_t sim_reply_len;                  /* 0: not here yet */
+static dispatch_semaphore_t sim_look;
+
+/* card status, before it is changed for iOS: is there a primary SIM? */
+static int sim_primary(const uint8_t *m, uint32_t len)
+{
+    for (uint32_t i = 7; i + 5 <= len; i += 3u + get16(m + i + 1)) {
+        if (m[i] == 0x10) {
+            return get16(m + i + 3) != 0xffff;
+        }
+    }
+    return -1;
+}
+
+/* the lock is held; the answer's length, 0 without one */
+static uint32_t sim_ask(const uint8_t *m, uint32_t len)
+{
+    sim_reply_len = 0;
+    (void)kernel_send(OURS << 8 | 0xb, m, len);
+    for (int i = 0; i < 250 && sim_reply_len == 0; i++) {
+        pthread_mutex_unlock(&lock);
+        usleep(20000);
+        pthread_mutex_lock(&lock);
+    }
+    return sim_reply_len;
+}
+
+/* writes the request that makes the first SIM found the primary one; 0: no SIM */
+static uint32_t sim_first(const uint8_t *m, uint32_t len, uint8_t *out, uint32_t *slot)
+{
+    for (uint32_t i = 7; i + 3 <= len; i += 3u + get16(m + i + 1)) {
+        const uint8_t *v = m + i + 3;
+        uint32_t l = get16(m + i + 1), p = 9;
+        if (m[i] != 0x10 || i + 3 + l > len || l < 9) {
+            continue;
+        }
+        for (uint32_t s = 0; s < v[8] && p + 6 <= l; s++) {
+            uint32_t apps = v[p + 5];
+            p += 6;
+            while (apps-- != 0) {
+                if (p + 7 > l || p + 7 + v[p + 6] + 7 > l) {
+                    return 0;
+                }
+                uint32_t id = v[p + 6];
+                if ((v[p] == 1 || v[p] == 2) && id <= 32) {
+                    uint8_t what[34] = { (uint8_t)(s + 1), (uint8_t)id };
+                    static const uint8_t first[2] = { 0, 1 };       /* session: primary, phone network; activate */
+                    memcpy(what + 2, v + p + 7, id);
+                    *slot = s + 1;
+                    return put_tlv(out, put_tlv(out, 7, 1, first, 2), 0x10, what, 2 + id);
+                }
+                p += 7 + id + 7;
+            }
+        }
+    }
+    return 0;
+}
+
+static void *sim_choose(void *arg)
+{
+    uint16_t id = 0;
+    (void)arg;
+    for (;;) {
+        for (int tries = 0; tries < 60; tries++) {      /* two minutes: the card comes up after the modem */
+            uint8_t ask[64] = { 0 }, status[sizeof(sim_reply)];
+            uint32_t slot = 0, n = 0;
+            int have = -1;
+            pthread_mutex_lock(&lock);
+            if (modem_has(0xb)) {
+                put16(ask + 1, ++id);
+                put16(ask + 3, 0x2f);
+                n = sim_ask(ask, 7);
+                memcpy(status, sim_reply, n);
+                have = n ? sim_primary(status, n) : -1;
+                if (have == 0 && (n = sim_first(status, n, ask, &slot)) != 0) {
+                    put16(ask + 1, ++id);
+                    put16(ask + 3, 0x38);
+                    uint32_t a = sim_ask(ask, n);
+                    say("SweetBaseband: no primary SIM: slot %u asked for, %s\n", slot,
+                        a < 14 ? "no answer" : get16(sim_reply + 10) ? "refused" : "ok");
+                }
+            }
+            pthread_mutex_unlock(&lock);
+            if (have == 1) {
+                break;
+            }
+            sleep(2);
+        }
+        dispatch_semaphore_wait(sim_look, DISPATCH_TIME_FOREVER);
+    }
     return NULL;
 }
 
@@ -570,6 +669,9 @@ static void control(int l, uint8_t client, const uint8_t *m, uint32_t len)
         if (v[0] == 6 && !modem_has(6)) {
             err = 0x1f;                         /* invalid service type */
             break;
+        }
+        if (v[0] == 0xb) {
+            k = 14;                             /* 15 there is ours (sim_choose) */
         }
         while (k > 0 && owner[v[0]][k]) {
             k--;
@@ -914,6 +1016,18 @@ static void *reader(void *arg)
             say("SweetBaseband: service %#x: a message of %u bytes was cut\n", svc, total);
             continue;
         }
+        if (svc == 0xb && k == OURS) {
+            pthread_mutex_lock(&lock);
+            if (m[0] == 2 && total <= sizeof(sim_reply)) {
+                memcpy(sim_reply, m, total);
+                sim_reply_len = total;
+            }
+            pthread_mutex_unlock(&lock);
+            continue;
+        }
+        if (svc == 0xb && m[0] == 4 && get16(m + 3) == 0x32 && sim_primary(m, total) == 0) {
+            dispatch_semaphore_signal(sim_look);
+        }
         if (svc == 0xb && k != 0) {
             shape(m[0] == 2 ? "SIM, answers" : "SIM, tells", m, total);
             if ((m[0] == 2 && get16(m + 3) == 0x2f) || (m[0] == 4 && get16(m + 3) == 0x32)) {
@@ -992,9 +1106,12 @@ static int open_kernel(void)
         say("SweetBaseband: no kernel service: %#x\n", e);
         return 0;
     }
+    sim_look = dispatch_semaphore_create(0);
     pthread_create(&th, NULL, reader, NULL);
     pthread_detach(th);
     pthread_create(&th, NULL, data_setup, NULL);
+    pthread_detach(th);
+    pthread_create(&th, NULL, sim_choose, NULL);
     pthread_detach(th);
     return 1;
 }
