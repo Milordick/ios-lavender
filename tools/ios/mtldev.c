@@ -2196,6 +2196,38 @@ virtual_audio(struct sg_device *d, int on)
 	sg_log(d, t);
 }
 
+/*
+ * "ct": what a program is told about the mobile network, by the calls SpringBoard's status bar uses. States only.
+ */
+static void
+ask_telephony(struct sg_device *d)
+{
+	char t[200], w[100];
+	int (*get)(void *, char *, long, uint32_t) = (int (*)(void *, char *, long, uint32_t))dlsym((void *)-2, "CFStringGetCString");
+	void *mg = dlopen("/usr/lib/libMobileGestalt.dylib", 2);
+	int (*yes)(void *) = (int (*)(void *))dlsym(mg, "MGGetBoolAnswer");
+	static const char *const ask[] = { "telephony", "cellular-data", "sms", "HasBaseband", "SupportsSOS" };
+	for (unsigned i = 0; yes && i < sizeof(ask) / sizeof(ask[0]); i++) {
+		snprintf(t, sizeof(t), "ct: MobileGestalt %s: %d", ask[i], yes(CFStringCreateWithCString(0, ask[i], 0x08000100)));
+		sg_log(d, t);
+	}
+	void *ct = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", 2);
+	static const char *const state[] = { "CTRegistrationGetStatus", "CTSIMSupportGetSIMStatus" };
+	for (unsigned i = 0; i < 2; i++) {
+		void *(*f)(void) = (void *(*)(void))dlsym(ct, state[i]);
+		void *v = f ? f() : 0;
+		w[0] = 0;
+		if (v) {
+			get(v, w, sizeof(w), 0x08000100);
+		}
+		snprintf(t, sizeof(t), "ct: %s: %s", state[i], v ? w : f ? "nothing" : "no such call");
+		sg_log(d, t);
+	}
+	int (*bars)(void) = (int (*)(void))dlsym(ct, "CTIndicatorsGetSignalStrength");
+	snprintf(t, sizeof(t), "ct: signal %d", bars ? bars() : -1);
+	sg_log(d, t);
+}
+
 /* "cc": CommCenter starts again, with sweet-SweetBaseband.new if it is there (a new file, not new contents in the
  * old one: the kernel keeps the signature of a file it has run) */
 static void
@@ -2332,6 +2364,11 @@ main(int argc, char **argv)
 	if (gotext[0] == 'c' && gotext[1] == 'c') {
 		(void)sg_open(&d);
 		restart_commcenter(&d);
+		return 0;
+	}
+	if (gotext[0] == 'c' && gotext[1] == 't') {
+		(void)sg_open(&d);
+		ask_telephony(&d);
 		return 0;
 	}
 	if (gotext[0] == 'v' && gotext[1] == 't') {
