@@ -1,0 +1,79 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2545,6 +2545,13 @@
+ /* 0348: the amplifier's level in calls ("call amp N"). The plug-in's bass filter and heat guard do not see this sound,
+  * but it is only a voice, and arrives weaker than music: levels 3 and 4 were heard, but too quiet (0349). */
+ static volatile unsigned vc_amp = 6;
++/* 0350: the voice's own gain on the speaker ("call gain N"), 3 dB apart: the volume block of the ADSP's receive chain,
++ * 1.0 = 0x2000. Even the amplifier's highest level was too quiet in a call. The block needs the default chain. */
++static const uint16_t vc_gains[] = { 0x2000, 0x2d41, 0x4000, 0x5a9e, 0x7fff };
++#define VC_GAINS (sizeof(vc_gains) / sizeof(vc_gains[0]))
++static volatile unsigned vc_gain = 2;                   /* wanted */
++static unsigned vc_gain_set = 99;                       /* the ADSP was told */
++static volatile uint32_t vc_gain_status = 0xffffffff;
+ static void vc_answer(const uint8_t *d, uint32_t token, uint32_t status);
+ 
+ static void
+@@ -4400,6 +4407,10 @@
+ 	if (token == VC_CMD + 50 && status != 0) {
+ 		printf("SWEET CALL: mute: status 0x%x\n", status);
+ 	}
++	if (token == VC_CMD + 51) {
++		vc_gain_status = status;
++		printf("SWEET CALL: gain %u: status 0x%x\n", vc_gain_set, status);
++	}
+ 	if (vc.step == 0 || token != VC_CMD + vc.step) {
+ 		return;
+ 	}
+@@ -4452,7 +4463,7 @@
+ 	}
+ 	case 5: {
+ 		struct { uint16_t dir, tx; uint32_t tx_top; uint16_t rx; uint32_t rx_top, profile, mode; uint16_t ec; char name[20]; }
+-		__attribute__((packed)) m = { 2, MIC_PORT, vc.cancel ? 0x00010F71 : 0x00010F70, (uint16_t)VC_RX, 0x00010F70, 0x0001135E, 0x00010F7C, 0xffff, { 0 } };
++		__attribute__((packed)) m = { 2, MIC_PORT, vc.cancel ? 0x00010F71 : 0x00010F70, (uint16_t)VC_RX, vc.spk ? 0x00010F77 : 0x00010F70, 0x0001135E, 0x00010F7C, 0xffff, { 0 } };
+ 		vc_send(11, vc.version >= 22 ? 0x00013169u : 0x000112BFu, &m, sizeof(m));
+ 		break;
+ 	}
+@@ -4597,6 +4608,8 @@
+ 			vc.spk = snd_route == 0;
+ 			vc.asked = vc.attached = vc.started = false;
+ 			vc.muted = 0;
++			vc_gain_set = 99;
++			vc_gain_status = 0xffffffff;
+ 			vc.ports[0] = vc.ports[1] = vc.ports[2] = 0;
+ 			vc_go(1);
+ 		}
+@@ -4610,6 +4623,11 @@
+ 			vc.muted = vc.mute;
+ 			printf("SWEET CALL: microphone %s\n", vc.muted ? "off" : "on");
+ 			snd_cmd(10, 0x0001138Bu, 0, (uint16_t)vc.ports[1], VC_CMD + 50, m, sizeof(m));
++		} else if (vc.spk && vc_gain_set != vc_gain) {  /* 0350 */
++			uint32_t g[8] = { 0, 0, 0, 16, 0x00010EF5, 0x00010E12, 4, 0 };
++			vc_gain_set = vc_gain;
++			g[7] = vc_gains[vc_gain_set];
++			snd_cmd(11, 0x0001133Du, 0, (uint16_t)vc.ports[2], VC_CMD + 51, g, sizeof(g));
+ 		}
+ 		return;
+ 	}
+@@ -5137,13 +5155,18 @@
+ 			vc_amp = (unsigned)(c[9] - '0');
+ 		}
+ 		snprintf(out, n, "level %u of %u in calls; the amplifier has %u", vc_amp, (unsigned)AMP_CALL_LEVELS - 1, amp_level_set);
++	} else if (strncmp(c, "call gain ", 10) == 0) { /* 0350: 0 to 4, 3 dB apart, also during a call */
++		if (c[10] >= '0' && c[10] < (char)('0' + VC_GAINS) && c[11] == 0) {
++			vc_gain = (unsigned)(c[10] - '0');
++		}
++		snprintf(out, n, "gain %u of %u in calls; the ADSP has %u, its answer 0x%x", vc_gain, (unsigned)VC_GAINS - 1, vc_gain_set, vc_gain_status);
+ 	} else if (strcmp(c, "call off") == 0) {
+ 		vc.want = 0;
+ 		snprintf(out, n, "ok");
+ 	} else if (strcmp(c, "call") == 0) {
+-		snprintf(out, n, "call sound: %s (step %u%s), %s, microphone %s, earpiece %u, speaker %u, recording %u, amplifier level %u", vc.step == VC_RUN ? "on" : vc.want ? "asked for" : "off",
++		snprintf(out, n, "call sound: %s (step %u%s), %s, microphone %s, earpiece %u, speaker %u, recording %u, amplifier level %u, gain %u (0x%x)", vc.step == VC_RUN ? "on" : vc.want ? "asked for" : "off",
+ 		    vc.step, vc.failed ? ", failed" : "", snd_route == 0 ? "speaker" : snd_route == 1 ? "earpiece" : "headphones",
+-		    vc.mute ? "off" : "on", ear_step, sa.step, mic.step, amp_level_set);
++		    vc.mute ? "off" : "on", ear_step, sa.step, mic.step, amp_level_set, vc_gain_set, vc_gain_status);
+ 	} else if (strcmp(c, "jack") == 0) {            /* 0335 */
+ 		snprintf(out, n, "headphone jack: %s", jack_in ? "plugged in" : "empty");
+ 	} else if (strncmp(c, "hpvol ", 6) == 0 && c[6] >= '0' && c[6] <= '6' && c[7] >= '0' && c[7] <= '9' && c[8] == 0) {
