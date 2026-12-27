@@ -2178,6 +2178,50 @@ va_trace(struct sg_device *d, int on)
 	sg_log(d, t);
 }
 
+/*
+ * "wb": the scheduler dasd shares out the widgets' refresh budget in slots of 15 minutes, starting where it stopped last
+ * time, and saves the new date only at the end. A date from a start with a wrong clock (1970) means two million slots,
+ * with a query to coreduetd for every eighth: it never ends. A date before 2020 becomes now, and dasd starts anew.
+ */
+extern const void *CFPreferencesCopyValue(const void *, const void *, const void *, const void *);
+extern const void *CFDateCreate(void *, double);
+extern double CFDateGetAbsoluteTime(const void *);
+extern unsigned long CFDateGetTypeID(void), CFGetTypeID(const void *);
+extern double CFAbsoluteTimeGetCurrent(void);
+
+static void
+widget_budget_date(struct sg_device *d)
+{
+	static int pids[2048];
+	const uint32_t utf8 = 0x08000100;
+	const double y2020 = 599529600.0;       /* seconds since 2001 */
+	const void *dom = CFStringCreateWithCString(0, "com.apple.dasd.widgetRefreshBudgets", utf8), *key = CFStringCreateWithCString(0, "lastModulation", utf8);
+	const void *users[2] = { CFStringCreateWithCString(0, "mobile", utf8), kCFPreferencesCurrentUser };
+	double now = CFAbsoluteTimeGetCurrent();
+	char name[64], t[160];
+	int changed = 0, k = -1;
+	for (int u = 0; u < 2; u++) {
+		const void *v = CFPreferencesCopyValue(key, dom, users[u], kCFPreferencesAnyHost);
+		double was = v && CFGetTypeID(v) == CFDateGetTypeID() ? CFDateGetAbsoluteTime(v) : 0;
+		int ok = -1;
+		if (v && was < y2020 && now > y2020) {
+			CFPreferencesSetValue(key, CFDateCreate(0, now), dom, users[u], kCFPreferencesAnyHost);
+			ok = CFPreferencesSynchronize(dom, users[u], kCFPreferencesAnyHost);
+			changed += ok == 1;
+		}
+		snprintf(t, sizeof(t), "mtldev: widget budget date (%s): %s, %.0f s after 2001; now %.0f; saved %d", u ? "own" : "mobile", v ? "there" : "none", was, now, ok);
+		sg_log(d, t);
+	}
+	int n = changed ? proc_listallpids(pids, sizeof(pids)) : 0;
+	for (int i = 0; i < n && i < 2048; i++) {
+		if (proc_name(pids[i], name, sizeof(name)) > 0 && strcmp(name, "dasd") == 0) {
+			k = kill(pids[i], 9);
+		}
+	}
+	snprintf(t, sizeof(t), "mtldev: widget budget date: %d changed; dasd stopped: %d", changed, k);
+	sg_log(d, t);
+}
+
 /* "va1", "va0": Apple's VirtualAudio.plugin (routing, volume, the device programs play on) back in place or away again */
 static void
 virtual_audio(struct sg_device *d, int on)
@@ -2423,6 +2467,11 @@ main(int argc, char **argv)
 	if (strncmp(gotext, "send ", 5) == 0) {
 		(void)sg_open(&d);
 		allow_sending(&d, gotext + 5);
+		return 0;
+	}
+	if (gotext[0] == 'w' && gotext[1] == 'b') {
+		(void)sg_open(&d);
+		widget_budget_date(&d);
 		return 0;
 	}
 	if (gotext[0] == 'v' && gotext[1] == 't') {

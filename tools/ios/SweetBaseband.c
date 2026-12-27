@@ -1007,6 +1007,40 @@ static int idle_call(void) { return 0; }
 static int idle_free(struct transport *t) { (void)t; return 1; }
 static int files_yes(void) { return 1; }
 
+/*
+ * "Save the modem's files": CommCenter calls this again as soon as it returns, for as long as the file server runs. On
+ * an iPhone it waits until the modem has something to save. An answer at once kept 1.7 cores busy all the time. The wait
+ * has an end, so that a save somebody asked for is reported done before CommCenter gives up on it.
+ */
+#define FILES_WAIT_S 5
+static pthread_mutex_t files_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t files_change = PTHREAD_COND_INITIALIZER;
+static int files_stopped;
+
+static int files_running(int run)
+{
+    pthread_mutex_lock(&files_lock);
+    files_stopped = !run;
+    pthread_cond_broadcast(&files_change);
+    pthread_mutex_unlock(&files_lock);
+    return 1;
+}
+
+static int files_do_start(void) { return files_running(1); }
+static int files_do_stop(void) { return files_running(0); }
+
+static int files_do_flush(void)
+{
+    struct timespec end;
+    clock_gettime(CLOCK_REALTIME, &end);
+    end.tv_sec += FILES_WAIT_S;
+    pthread_mutex_lock(&files_lock);
+    while (!files_stopped && pthread_cond_timedwait(&files_change, &files_lock, &end) == 0) {
+    }
+    pthread_mutex_unlock(&files_lock);
+    return 1;
+}
+
 static int sweet_create(struct transport *t, struct params *p)
 {
     int l = 0;
@@ -1164,9 +1198,9 @@ static const struct { const void *new, *old; const char *name; } hooks[] = {
     { (const void *)sweet_pdp_instance, (const void *)pdp_instance, "pdp helper" },
     { (const void *)sweet_pdp_register, (const void *)pdp_register, "pdp events" },
     { (const void *)files_yes, (const void *)files_create, "files create" },
-    { (const void *)files_yes, (const void *)files_start, "files start" },
-    { (const void *)files_yes, (const void *)files_flush, "files flush" },
-    { (const void *)files_yes, (const void *)files_stop, "files stop" },
+    { (const void *)files_do_start, (const void *)files_start, "files start" },
+    { (const void *)files_do_flush, (const void *)files_flush, "files flush" },
+    { (const void *)files_do_stop, (const void *)files_stop, "files stop" },
     { (const void *)idle_call, (const void *)files_flushing, "files flushing" },
 };
 
