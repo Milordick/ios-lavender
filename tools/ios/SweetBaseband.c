@@ -135,8 +135,8 @@ static int kernel_send(uint32_t client, const void *m, uint32_t len)
     return e == 0;
 }
 
-/* with the log on: the shape of a SIM message. Contents only of what names no one: sessions, slots, card states */
-static void sim_shape(const char *way, const uint8_t *m, uint32_t len)
+/* with the log on: the shape of a message. Contents only of what names no one: sessions, slots, card states */
+static void shape(const char *way, const uint8_t *m, uint32_t len)
 {
     char out[300];
     size_t n = 0;
@@ -154,7 +154,7 @@ static void sim_shape(const char *way, const uint8_t *m, uint32_t len)
         }
     }
     out[n] = 0;
-    say("SweetBaseband: SIM %s %#x:%s\n", way, msg, out);
+    say("SweetBaseband: to %s %#x:%s\n", way, msg, out);
 }
 
 /*
@@ -418,7 +418,7 @@ static int frame(int l, const uint8_t *q, uint32_t len)
      * under the same numbers is something else. The same answer for a service it does not have at all. */
     if (svc == 0xb) {
         static uint8_t copy[MAX_MSG];
-        sim_shape("asks", m, len);
+        shape("SIM, asks", m, len);
         if (len <= sizeof(copy)) {
             memcpy(copy, m, len);
             sim_request(copy, len);
@@ -427,9 +427,18 @@ static int frame(int l, const uint8_t *q, uint32_t len)
     }
     int sent = svc < 0xe0 && modem_has(svc) && kernel_send((uint32_t)client << 8 | svc, m, len);
     if (!sent) {
+        if (show[0] != 0) {
+            char what[8];
+            snprintf(what, sizeof(what), "%x/%u", svc, client);
+            shape(what, m, len);
+        }
+        int activation = 0;
         uint8_t r[14] = { 2, m[1], m[2], m[3], m[4], 7, 0, 2, 4, 0, 1, 0, 0x5e, 0 };    /* not supported */
         if (get16(m + 3) == 0) {                /* "forget my settings": there are none */
             r[10] = r[12] = 0;
+        } else if (svc == 0xe2 && get16(m + 3) == 0xb00c) {     /* tell me about activation: yes */
+            r[10] = r[12] = 0;
+            activation = 1;
         } else if (svc == 6) {
             /* positioning: locationd resets the whole modem on "not supported", and accepts "no effect" */
             r[12] = 0x1a;
@@ -437,6 +446,12 @@ static int frame(int l, const uint8_t *q, uint32_t len)
             say("SweetBaseband: service %#x message %#x: not in this modem\n", svc, get16(m + 3));
         }
         deliver(l, svc, client, r, sizeof(r));
+        if (activation) {
+            /* An iPhone's modem is locked until Apple's ticket activates it. This one is not an iPhone's and has no
+             * such lock, so there is nothing to activate: state 0 is activated, and 2 in 0x4f is provisioned. */
+            static const uint8_t open[] = { 4, 0, 0, 0x0c, 0xb0, 8, 0, 1, 1, 0, 0, 0x4f, 1, 0, 2 };
+            deliver(l, svc, client, open, sizeof(open));
+        }
     }
     return 1;
 }
@@ -536,10 +551,10 @@ static void *reader(void *arg)
             continue;
         }
         if (svc == 0xb && k != 0) {
-            sim_shape(m[0] == 2 ? "answers" : "tells", m, total);
+            shape(m[0] == 2 ? "SIM, answers" : "SIM, tells", m, total);
             if ((m[0] == 2 && get16(m + 3) == 0x2f) || (m[0] == 4 && get16(m + 3) == 0x32)) {
                 total = sim_one_slot(m, total);
-                sim_shape("shown as", m, total);
+                shape("SIM, shown as", m, total);
             }
         }
         /* requests the modem refused: numbers only */
