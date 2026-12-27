@@ -339,6 +339,35 @@ gestalt_ask(struct sg_device *d, const char *keys)
 	}
 }
 
+/* "xpc NAME": an empty message to a service, so that launchd starts its program; the kind of the answer */
+void
+xpc_wake(struct sg_device *d, const char *name)
+{
+	char b[80], t[200];
+	int n = 0;
+	void *x = dlopen("/usr/lib/system/libxpc.dylib", 2);
+	void *(*open)(const char *, void *, unsigned long) = (void *(*)(const char *, void *, unsigned long))dlsym(x, "xpc_connection_create_mach_service");
+	void (*handler)(void *, void (^)(void *)) = (void (*)(void *, void (^)(void *)))dlsym(x, "xpc_connection_set_event_handler");
+	void (*resume)(void *) = (void (*)(void *))dlsym(x, "xpc_connection_resume");
+	void *(*make)(const void *, const void *, unsigned long) = (void *(*)(const void *, const void *, unsigned long))dlsym(x, "xpc_dictionary_create");
+	void (*post)(void *, void *) = (void (*)(void *, void *))dlsym(x, "xpc_connection_send_message");
+	for (; name[n] > ' ' && n < 79; n++) {
+		b[n] = name[n];
+	}
+	b[n] = 0;
+	if (open && handler && resume && make && post) {
+		void *c = open(b, 0, 0);
+		handler(c, ^(void *event) { (void)event; });
+		resume(c);
+		post(c, make(0, 0, 0));
+		for (int i = 0; i < 20; i++) {
+			usleep(500000);
+		}
+	}
+	snprintf(t, sizeof(t), "xpc: %s: sent", b);
+	sg_log(d, t);
+}
+
 void
 app_open(struct sg_device *d, const char *name)
 {

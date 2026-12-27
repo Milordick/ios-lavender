@@ -74,6 +74,7 @@ extern void ls_query(struct sg_device *);
 extern void ls_rebuild(struct sg_device *);
 extern void app_list(struct sg_device *);
 extern void app_open(struct sg_device *, const char *);
+extern void xpc_wake(struct sg_device *, const char *);
 extern void gestalt_ask(struct sg_device *, const char *);
 extern void ls_register_list(struct sg_device *);
 extern void ca_test(struct sg_device *, id);        /* catest.c */
@@ -2891,6 +2892,11 @@ main(int argc, char **argv)
 		/* alone: what the backup asks for (MobileBackup ends the program if one is missing) */
 		gestalt_ask(&d, gotext[2] == ' ' ? gotext + 3 : "DeviceClass UniqueDeviceID SerialNumber ProductType BuildVersion ProductVersion "
 		    "DeviceColor DeviceEnclosureColor DeviceCoverGlassColor DeviceHousingColor DeviceBackingColor HWModelStr marketing-name ReleaseType");
+		return 0;
+	}
+	if (gotext[0] == 'x' && gotext[1] == 'p' && gotext[2] == 'c' && gotext[3] == ' ') {
+		(void)sg_open(&d);
+		xpc_wake(&d, gotext + 4);
 		return 0;
 	}
 	if (gotext[0] == 'a' && gotext[1] == 'p') {
