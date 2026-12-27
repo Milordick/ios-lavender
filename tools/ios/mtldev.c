@@ -2222,6 +2222,50 @@ widget_budget_date(struct sg_device *d)
 	sg_log(d, t);
 }
 
+/*
+ * "wn": what "which network are we on" gives, as wifid asks it: the bare ioctl with its error code, the same after the
+ * two clock calls and the log call that Apple's library makes before it reads the code, then the library itself.
+ */
+extern int ioctl(int, unsigned long, ...), socket(int, int, int), close(int);
+extern int *__error(void);
+extern int mach_timebase_info(void *);
+extern uint64_t mach_absolute_time(void);
+
+static void
+wifi_network_answer(struct sg_device *d)
+{
+	static uint8_t data[2048];
+	struct { char name[16]; uint32_t type, value, length, pad; void *data; } r = { "en0", 103, 0, 1164, 0, data };
+	char t[200];
+	uint32_t tb[2];
+	void *io = dlopen("/System/Library/PrivateFrameworks/IO80211.framework/IO80211", 2);
+	uint8_t (*enabled)(void *, uint8_t) = (uint8_t (*)(void *, uint8_t))dlsym((void *)-2, "os_log_type_enabled");
+	void *log = dlsym((void *)-2, "_os_log_default");
+	int (*aopen)(void **) = (int (*)(void **))dlsym(io, "Apple80211Open");
+	int (*abind)(void *, const void *) = (int (*)(void *, const void *))dlsym(io, "Apple80211BindToInterface");
+	int (*current)(void *, const void **) = (int (*)(void *, const void **))dlsym(io, "Apple80211CopyCurrentNetwork");
+	int s = socket(2, 2, 0), e[4] = { -1, -1, -1, -1 };
+	*__error() = 77;
+	int ret = ioctl(s, 0xc02869c9, &r);
+	e[0] = *__error();
+	(void)mach_absolute_time();
+	e[1] = *__error();
+	(void)mach_timebase_info(tb);
+	e[2] = *__error();
+	int on = enabled && log ? enabled(log, 0) : -1;
+	e[3] = *__error();
+	snprintf(t, sizeof(t), "mtldev: network ioctl: returns %d, code %d; after the clock %d, the timebase %d, the log question (%d) %d", ret, e[0], e[1], e[2], on, e[3]);
+	sg_log(d, t);
+	close(s);
+	void *h = 0;
+	const void *net = 0;
+	int o = aopen ? aopen(&h) : -1, b = o == 0 && abind ? abind(h, CFStringCreateWithCString(0, "en0", 0x08000100)) : -1;
+	*__error() = 77;
+	int c = b == 0 && current ? current(h, &net) : -1;
+	snprintf(t, sizeof(t), "mtldev: Apple80211: open %d, bind %d; current network: returns %d, code %d, %s", o, b, c, *__error(), net ? "a network" : "none");
+	sg_log(d, t);
+}
+
 /* "va1", "va0": Apple's VirtualAudio.plugin (routing, volume, the device programs play on) back in place or away again */
 static void
 virtual_audio(struct sg_device *d, int on)
@@ -2472,6 +2516,11 @@ main(int argc, char **argv)
 	if (gotext[0] == 'w' && gotext[1] == 'b') {
 		(void)sg_open(&d);
 		widget_budget_date(&d);
+		return 0;
+	}
+	if (gotext[0] == 'w' && gotext[1] == 'n') {
+		(void)sg_open(&d);
+		wifi_network_answer(&d);
 		return 0;
 	}
 	if (gotext[0] == 'v' && gotext[1] == 't') {
