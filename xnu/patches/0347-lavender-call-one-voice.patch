@@ -1,0 +1,12 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -4453,7 +4453,7 @@
+ 		break;
+ 	}
+ 	case 6: {
+-		uint16_t m[2] = { 1, VC_RXCH };
++		uint16_t m[2] = { 1, 1 };               /* 0347: always one voice; the port's own channels are in the format */
+ 		if (vc.version >= 22) {
+ 			vc_send(11, 0x00013199u, m, sizeof(m));
+ 		} else {
