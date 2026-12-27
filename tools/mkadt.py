@@ -110,6 +110,15 @@ def baseband_node():
     ])
 
 
+
+def sandbox_node():
+    """Programs whose signature asks for one of these profiles are confined by the kernel (0344): they read messages of strangers."""
+    return node('sweet-sandbox', [
+        ('AAPL,phandle', u32(0x53425801)),
+        ('confined-profiles', cstr('blastdoor-messages') + cstr('blastdoor-ids')),
+    ])
+
+
 def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     phys_base, mem_size = ((MID_PHYS_BASE, MID_MEM_SIZE) if midmem else
@@ -305,7 +314,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband] if lavender else [] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node()] if lavender else [] if qemu else [ufs]))
 
 
 if __name__ == '__main__':

@@ -2294,6 +2294,27 @@ run_child(struct sg_device *d, char *text)
 	sg_log(d, t);
 }
 
+/* "sbx": is a program that asks for a BlastDoor profile confined, and an ordinary one not? (sandboxtest.c) */
+static void
+sandbox_test(struct sg_device *d)
+{
+	static const struct { const char *path; int want; } what[2] = {
+		{ "/private/var/sweet-sbx-confined-2", 48 }, { "/private/var/sweet-sbx-plain-2", 31 } };
+	static char *const env[] = { 0 };
+	for (int i = 0; i < 2; i++) {
+		char t[120];
+		int pid = 0, st = 0;
+		char *const av[] = { "sandboxtest", 0 };
+		int r = posix_spawn(&pid, what[i].path, 0, 0, av, env);
+		if (r == 0) {
+			waitpid(pid, &st, 0);
+		}
+		snprintf(t, sizeof(t), "mtldev: %s: spawn %d, status %#x: %s", what[i].path, r, st,
+		    r == 0 && st == what[i].want << 8 ? "PASS" : "FAIL");
+		sg_log(d, t);
+	}
+}
+
 static int
 supervise(int again)
 {
@@ -2392,6 +2413,11 @@ main(int argc, char **argv)
 	if (gotext[0] == 'c' && gotext[1] == 't') {
 		(void)sg_open(&d);
 		ask_telephony(&d);
+		return 0;
+	}
+	if (strncmp(gotext, "sbx", 3) == 0) {
+		(void)sg_open(&d);
+		sandbox_test(&d);
 		return 0;
 	}
 	if (strncmp(gotext, "send ", 5) == 0) {
