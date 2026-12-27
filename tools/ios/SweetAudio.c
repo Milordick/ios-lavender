@@ -54,7 +54,7 @@ struct Host {
 	void *copyStorage, *writeStorage, *deleteStorage, *requestChange;
 };
 
-enum { kPlugIn = 1, kDevice = 2, kStream = 3, kInput = 4, kMute = 5, kVolume = 6, kSource = 7, kClock = 8, kHawk = 9, kHawkIn = 10, kAmp = 11, kAmpIn = 12, kEarMute = 13, kEarVolume = 14, kHpMute = 15, kHpVolume = 16, kJack = 17 };   /* VirtualAudio wants the microphone on "Codec" too */
+enum { kPlugIn = 1, kDevice = 2, kStream = 3, kInput = 4, kMute = 5, kVolume = 6, kSource = 7, kClock = 8, kHawk = 9, kHawkIn = 10, kAmp = 11, kAmpIn = 12, kEarMute = 13, kEarVolume = 14, kHpMute = 15, kHpVolume = 16, kJack = 17, kBb = 18, kBbIn = 19, kBbOut = 20 };   /* VirtualAudio wants the microphone on "Codec" too */
 #define UID     "Codec"                 /* the name VirtualAudio.plugin knows the built-in sound device by */
 #define RATE    48000.0
 #define RING    16384u                  /* frames; also the period of the zero time stamps */
@@ -76,14 +76,16 @@ static const int16_t *_Atomic gMic;
 static _Atomic int gMicReading, gMicRun;
 static _Atomic UInt64 gMicZero, gReadAt;        /* when frame 0 was recorded; the last read */
 static _Atomic UInt32 gMicPeak, gMicFrames, gMicEarly;
-static UInt32 gRunning, gHawkRunning[2];
-static _Atomic UInt64 gHawkZero[2];
+static UInt32 gRunning, gHawkRunning[3];
+static _Atomic UInt64 gHawkZero[3];
 static _Atomic UInt32 gPeak, gFrames;   /* since the start: the loudest sample passed on, and how many */
 static _Atomic float gGuard;            /* the lowest gain the heat guard used */
 /* Silent companions VirtualAudio looks for on iPhone10,3: "Hawking", a microphone needed beside every speaker route,
  * and "Speaker", the amplifier; without feedback inputs there, speaker protection runs open loop. */
-#define IS_COMP(o) ((o) == kHawk || (o) == kAmp)
-#define COMP(o)    ((o) >= kAmp)
+/* "Baseband Voice": the modem's side of a phone call; with it VirtualAudio has a route for calls. The ADSP carries the
+ * voice by itself: the streams here are silent, only their start and stop count. */
+#define IS_COMP(o) ((o) == kHawk || (o) == kAmp || (o) == kBb)
+#define COMP(o)    ((o) >= kBb ? 2 : (o) >= kAmp)
 static _Atomic UInt64 gZero, gSeed;
 /* the speaker's volume: done here, on the samples. VirtualAudio numbers a codec's outputs by element: 1 headphones, 3 receiver, 4 speaker */
 #define SPEAKER 4
@@ -475,9 +477,9 @@ set_volume(ObjID o, float db, UInt32 mute)
 static OSStatus
 value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *size, void *out)
 {
-	static const ObjID devs[3] = { kDevice, kHawk, kAmp }, strs[2] = { kStream, kInput }, hstr[2] = { kHawkIn, kAmpIn };
-	const int hawk = o >= kHawk && o <= kAmpIn, comp = COMP(o);
-	int input = a->scope == 'inpt' || o == kInput || hawk, all = a->scope == 'glob';
+	static const ObjID devs[4] = { kDevice, kHawk, kAmp, kBb }, strs[2] = { kStream, kInput }, hstr[2] = { kHawkIn, kAmpIn }, bstr[2] = { kBbIn, kBbOut };
+	const int bb = o >= kBb && o <= kBbOut, hawk = (o >= kHawk && o <= kAmpIn) || bb, comp = COMP(o);
+	int input = a->scope == 'inpt' || o == kInput || (hawk && !(bb && (a->scope == 'outp' || o == kBbOut))), all = a->scope == 'glob';
 	if (is_control(o)) {
 		return control(o, a, qsize, q, room, size, out);
 	}
@@ -490,7 +492,7 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 	case 'clas':
 		PUT(UInt32, o == kPlugIn ? 'aplg' : o == kDevice || IS_COMP(o) ? 'adev' : 'astr');
 	case 'stdv':
-		PUT(ObjID, o == kPlugIn ? 0 : o == kDevice || IS_COMP(o) ? kPlugIn : o == kHawkIn ? kHawk : o == kAmpIn ? kAmp : kDevice);
+		PUT(ObjID, o == kPlugIn ? 0 : o == kDevice || IS_COMP(o) ? kPlugIn : o == kHawkIn ? kHawk : o == kAmpIn ? kAmp : bb ? kBb : kDevice);
 	case 'lmak':
 		PUTSTR("Sweet");
 	}
@@ -498,7 +500,7 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 		switch (a->sel) {
 		case 'ownd':
 		case 'dev#':
-			return list(devs, 3, sizeof(ObjID), room, size, out);
+			return list(devs, 4, sizeof(ObjID), room, size, out);
 		case 'uidd': {
 			ObjID r = 0;
 			if (out && qsize == sizeof(CFStringRef) && q && CFEqual(*(CFStringRef *)q, CFSTR(UID))) {
@@ -507,6 +509,8 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 				r = kHawk;
 			} else if (out && qsize == sizeof(CFStringRef) && q && CFEqual(*(CFStringRef *)q, CFSTR("Speaker"))) {
 				r = kAmp;
+			} else if (out && qsize == sizeof(CFStringRef) && q && CFEqual(*(CFStringRef *)q, CFSTR("Baseband Voice"))) {
+				r = kBb;
 			}
 			PUT(ObjID, r);
 		}
@@ -519,17 +523,26 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 		static const ObjID own[] = { kInput, kSource, kStream, kMute, kVolume, kEarMute, kEarVolume, kHpMute, kHpVolume, kJack, kClock };
 		switch (a->sel) {
 		case 'ownd':
+			if (bb) {
+				return list(bstr + (a->scope == 'outp'), all ? 2 : 1, sizeof(ObjID), room, size, out);
+			}
 			if (hawk) {
 				return list(&hstr[comp], a->scope != 'outp', sizeof(ObjID), room, size, out);
 			}
 			return list(own + (all || input ? 0 : 2), all ? 11 : input ? 2 : 8, sizeof(ObjID), room, size, out);
 		case 'stm#':
+			if (bb) {
+				return list(bstr + (a->scope == 'outp'), all ? 2 : 1, sizeof(ObjID), room, size, out);
+			}
 			if (hawk) {
 				return list(&hstr[comp], a->scope != 'outp', sizeof(ObjID), room, size, out);
 			}
 			return list(strs + (input ? 1 : 0), all ? 2 : 1, sizeof(ObjID), room, size, out);
 		case 'lnam':
 			if (hawk) {
+				if (bb) {
+					PUTSTR("Baseband Voice");
+				}
 				if (comp) {
 					PUTSTR("Speaker");
 				}
@@ -538,6 +551,9 @@ value(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32 *
 			PUTSTR("Speaker");
 		case 'uid ':
 			if (hawk) {
+				if (bb) {
+					PUTSTR("Baseband Voice");
+				}
 				if (comp) {
 					PUTSTR("Speaker");
 				}
@@ -688,7 +704,7 @@ is_settable(void *s, ObjID o, pid_t p, const Addr *a, Boolean *yes)
 		missing("canset", o, a);
 	}
 	*yes = r == 0 && o != kJack && (is_control(o) ? a->sel == 'bcvl' || a->sel == 'lcsv' || a->sel == 'lcdv' || a->sel == 'scci' :
-	    ((o == kDevice || IS_COMP(o)) && a->sel == 'nsrt') || ((o == kStream || o == kInput || o == kHawkIn || o == kAmpIn) && (a->sel == 'sfmt' || a->sel == 'pft ' || a->sel == 'sact')));
+	    ((o == kDevice || IS_COMP(o)) && a->sel == 'nsrt') || ((o == kStream || o == kInput || o == kHawkIn || o == kAmpIn || o == kBbIn || o == kBbOut) && (a->sel == 'sfmt' || a->sel == 'pft ' || a->sel == 'sact')));
 	return r;
 }
 
@@ -757,6 +773,9 @@ start_io(void *s, ObjID o, UInt32 c)
 		if (gHawkRunning[COMP(o)]++ == 0) {
 			gHawkZero[COMP(o)] = mach_absolute_time();
 			gSeed++;
+			if (o == kBb) {
+				say("a call's sound starts, %s", kOutName[gOut]);
+			}
 		}
 		pthread_mutex_unlock(&gLock);
 		return 0;
@@ -800,6 +819,9 @@ stop_io(void *s, ObjID o, UInt32 c)
 {
 	if (IS_COMP(o)) {
 		pthread_mutex_lock(&gLock);
+		if (o == kBb && gHawkRunning[COMP(o)] == 1) {
+			say("a call's sound stops");
+		}
 		gHawkRunning[COMP(o)] -= gHawkRunning[COMP(o)] > 0;
 		pthread_mutex_unlock(&gLock);
 		return 0;
@@ -856,7 +878,7 @@ do_io(void *s, ObjID o, ObjID st, UInt32 c, UInt32 op, UInt32 n, const CycleInfo
 		}
 		return 0;
 	}
-	if (op != 'rite' || !buf || !i || i->out.mSampleTime < 0) {
+	if (o != kDevice || op != 'rite' || !buf || !i || i->out.mSampleTime < 0) {
 		return 0;
 	}
 	gWriting++;
