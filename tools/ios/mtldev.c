@@ -2299,7 +2299,7 @@ static void
 sandbox_test(struct sg_device *d)
 {
 	static const struct { const char *path; int want; } what[2] = {
-		{ "/private/var/sweet-sbx-confined-2", 48 }, { "/private/var/sweet-sbx-plain-2", 31 } };
+		{ "/private/var/sweet-sbx-confined-3", 48 }, { "/private/var/sweet-sbx-plain-3", 31 } };
 	static char *const env[] = { 0 };
 	for (int i = 0; i < 2; i++) {
 		char t[120];

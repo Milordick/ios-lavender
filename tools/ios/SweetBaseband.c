@@ -1094,6 +1094,66 @@ static int hook(const void *old, const void *new)
     return e;
 }
 
+/*
+ * "Does the modem need an activation?" An iPhone's does: Apple locks it, and mobile internet stays shut until Apple's
+ * ticket is there. This phone's modem has no such lock and there is no ticket for it, so the answer is no.
+ * CommCenter asks its class ActivationController, by the virtual method in slot 10.
+ */
+static uint32_t activation_needed(void *self __attribute__((unused)))
+{
+    return 0;
+}
+
+static const uint64_t *find_word(const struct mach_header_64 *h, uint64_t value, const uint64_t *after)
+{
+    static const char *const segments[] = { "__DATA_CONST", "__DATA" };
+    for (int s = 0; s < 2; s++) {
+        unsigned long size = 0;
+        const uint64_t *w = (const uint64_t *)(const void *)getsegmentdata(h, segments[s], &size), *end = w + size / 8;
+        if (w == NULL || (after != NULL && after >= end)) {
+            continue;
+        }
+        for (const uint64_t *q = after != NULL && after >= w ? after + 1 : w; q < end; q++) {
+            if ((*q & ~(1ull << 63)) == value) {        /* the top bit of a class name's address is a mark */
+                return q;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void hook_activation_needed(void)
+{
+    static const char name[] = "\0" "20ActivationController";
+    int n = 0, e = -1;
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        unsigned long size = 0, text = 0;
+        if (h == NULL || h->filetype != MH_EXECUTE) {
+            continue;
+        }
+        const char *t = (const char *)getsegmentdata(h, "__TEXT", &size);
+        const char *found = t != NULL ? memmem(t, size, name, sizeof(name)) : NULL;
+        const uint64_t *type = found != NULL ? find_word(h, (uint64_t)found + 1, NULL) : NULL;
+        const uint32_t *code = (const uint32_t *)getsectiondata(h, "__TEXT", "__text", &text);
+        for (const uint64_t *v = NULL; type != NULL && (v = find_word(h, (uint64_t)(type - 1), v)) != NULL;) {
+            /* the class's own table: "offset to the top" 0, the type, then the methods */
+            uint64_t *slot = (uint64_t *)(uintptr_t)(v + 1 + 10);
+            if (v[-1] != 0 || *slot < (uint64_t)code || *slot >= (uint64_t)code + text) {
+                continue;
+            }
+            vm_address_t page = (vm_address_t)slot & ~(vm_address_t)(vm_page_size - 1);
+            n++;
+            e = vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+            if (e == 0) {
+                *slot = (uint64_t)(void *)activation_needed;
+                vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ);
+            }
+        }
+    }
+    say("SweetBaseband: the modem needs no activation: %d place%s, %d\n", n, n == 1 ? "" : "s", e);
+}
+
 /* the function is found by what it does with its arguments; without exactly one such, nothing is changed */
 static void hook_carrier_info(void)
 {
@@ -1140,6 +1200,7 @@ __attribute__((constructor)) static void loaded(void)
         }
     }
     hook_carrier_info();
+    hook_activation_needed();
     int list = open(LOG_ON, O_RDONLY);
     if (list >= 0) {
         ssize_t got = read(list, show, sizeof(show) - 1);

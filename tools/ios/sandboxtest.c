@@ -20,11 +20,14 @@ int main(void)
     char b[16];
     unsigned int c = 0;
     int r = 0;
-    int f = open("/private/var/sweet-sandboxtest.tmp", O_CREAT | O_WRONLY, 0600);
+    if (setgid(501) || setuid(501)) {      /* XNU asks no policy about files for a process with the kernel's own credentials */
+        return 99;
+    }
+    int f = open("/private/var/tmp/sweet-sandboxtest.tmp", O_CREAT | O_WRONLY, 0600);
     r |= f >= 0 ? 1 : 0;
     if (f >= 0) {
         close(f);
-        unlink("/private/var/sweet-sandboxtest.tmp");
+        unlink("/private/var/tmp/sweet-sandboxtest.tmp");
     }
     f = socket(AF_INET, SOCK_STREAM, 0);
     r |= f >= 0 ? 2 : 0;
