@@ -374,7 +374,7 @@ __asm__(".text\n .p2align 14\n _carrier_info_rest: nop\n nop\n nop\n nop\n ldr x
 typedef void carrier_info_fn(void *, uint32_t, CFDictionaryRef *, CFDictionaryRef *, void *, uint32_t, uint32_t, void *);
 static void carrier_info(void *self, uint32_t kind, CFDictionaryRef *who, CFDictionaryRef *activation, void *radio, uint32_t again, uint32_t slot, void *done)
 {
-    CFDictionaryRef ours = NULL;
+    CFDictionaryRef ours = NULL, nothing = NULL;
     if (kind == 1 && slot == 1 && who != NULL && *who == NULL) {        /* the SIM's carrier */
         /* asked for when the radio finds a network, which can be before the card is read: up to 3 s for that */
         for (int i = 0, there = 0; i < 60 && !there; i++) {
@@ -390,10 +390,19 @@ static void carrier_info(void *self, uint32_t kind, CFDictionaryRef *who, CFDict
     if (ours != NULL) {
         say("SweetBaseband: the carrier's settings go by the SIM card\n");
         who = &ours;
+        /* The SIM's home network is taken from there only if there are details of an activation too, whatever they
+         * say. There are none: an empty list. Without it iOS takes every network for a foreign one (roaming). */
+        if (activation == NULL || *activation == NULL) {
+            nothing = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            activation = &nothing;
+        }
     }
     ((carrier_info_fn *)(void *)carrier_info_rest)(self, kind, who, activation, radio, again, slot, done);
     if (ours != NULL) {
         CFRelease(ours);
+    }
+    if (nothing != NULL) {
+        CFRelease(nothing);
     }
 }
 
@@ -691,6 +700,15 @@ static int frame(int l, const uint8_t *q, uint32_t len)
         snprintf(what, sizeof(what), "data %x/%u, asks", svc, client);
         shape(what, m, len);
     }
+    if (svc == 5 && show[0] != 0) {             /* texts: the shape; contents of "tell me" (1) and "where to" (0x32) */
+        uint16_t msg = get16(m + 3);
+        shape("texts, asks", m, len);
+        for (uint32_t i = 7; (msg == 1 || msg == 0x32) && i < len && i < 47; i += 8) {
+            uint8_t b[8] = { 0 };
+            memcpy(b, m + i, len - i < 8 ? len - i : 8);
+            say("SweetBaseband:   %02x %02x %02x %02x %02x %02x %02x %02x\n", b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+        }
+    }
     if (svc == 5 && get16(m + 3) == 0x3c) {
         alerts_asked(client, m, len);
     }
@@ -826,6 +844,9 @@ static void *reader(void *arg)
                 total = sim_one_slot(m, total);
                 shape("SIM, shown as", m, total);
             }
+        }
+        if (svc == 5 && m[0] == 4) {            /* never what is in it */
+            say("SweetBaseband: texts, tells %#x: %u bytes, client %u\n", get16(m + 3), total, k);
         }
         /* requests the modem refused: numbers only */
         for (uint32_t i = 7; m[0] == 2 && i + 7 <= total; i += 3u + get16(m + i + 1)) {
