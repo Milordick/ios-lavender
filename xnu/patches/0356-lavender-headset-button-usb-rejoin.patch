@@ -1,7 +1,21 @@
 diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 --- a/bsd/dev/sweet_usb.c
 +++ b/bsd/dev/sweet_usb.c
-@@ -1593,6 +1593,9 @@
+@@ -1585,6 +1585,13 @@
+ 	}
+ }
+ 
++/*
++ * 0356: the host resets the bus and then does not get as far as a configuration (Windows: "device not recognised"): off
++ * the bus and back, 10 s after the first such reset; after each try that did not help twice as long, up to 80 s.
++ */
++static uint64_t ud_reset_at;
++static uint32_t ud_tries;
++
+ static void
+ ud_event(uint32_t ev)
+ {
+@@ -1593,6 +1600,9 @@
  		if (type == 1) {        /* USB reset */
  			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
  			printf("SWEET USB: bus reset\n");
@@ -11,20 +25,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  			ud_unconfigure();
  			if (ud.state != EP0_SETUP) {    /* a control transfer was cut off */
  				ud_end_transfer(0);
-@@ -1694,6 +1697,12 @@
- 
- /* 0352: off the bus for a second, and back as the other device */
- static bool ud_hw_start(void);
-+/*
-+ * 0356: the host resets the bus and then does not get as far as a configuration (Windows: "device not recognised"): off
-+ * the bus and back, 10 s after the first such reset; after each try that did not help twice as long, up to 80 s.
-+ */
-+static uint64_t ud_reset_at;
-+static uint32_t ud_tries;
- extern boolean_t PEGetMachineName(char *name, int maxLength);     /* IOPlatformExpert.cpp */
- static void
- ud_switch(void)
-@@ -1743,6 +1752,16 @@
+@@ -1743,6 +1753,16 @@
  			ud.want = 0;
  		}
  		if (ud.iphone != (ud.want != 0)) {
@@ -41,16 +42,16 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  			ud_switch();
  		}
  		uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
-@@ -2197,7 +2216,7 @@
+@@ -2197,7 +2217,7 @@
  static volatile uint32_t snd_route;
  static bool ear_hold, ear_good;
  static bool ear_hp;             /* 0335: the path goes to the headphone jack, not to the earpiece */
 -static volatile int hp_vol = -30;       /* dB, in the digital codec */
-+static volatile int hp_vol = -10;       /* dB, in the digital codec; 0356: as heard by ear, 30 before */
++static volatile int hp_vol = 0;         /* dB, in the digital codec; 0356: as Android and as heard by ear, -30 before */
  static volatile bool jack_on = true;
  static volatile uint32_t jack_in;       /* 0336: 1 = a plug is in */
  static void jack_tick(void);
-@@ -5459,6 +5478,77 @@
+@@ -5459,6 +5479,77 @@
  	return jack_in;
  }
  
@@ -128,7 +129,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  static void
  jack_tick(void)
  {
-@@ -5475,7 +5565,7 @@
+@@ -5475,7 +5566,7 @@
  	if (!jack_on || !afe_go || !mic_steady() || !ear_steady() || mach_absolute_time() < next) {
  		return;
  	}
@@ -137,7 +138,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  	if (up == 0) {
  		e = lavender_codec_open();
  		e = e ? e : codec_reset_once();
-@@ -5495,6 +5585,7 @@
+@@ -5495,6 +5586,7 @@
  		wakeup(&jack_chan);
  	}
  	seen = in;
@@ -145,7 +146,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  }
  
  static void
-@@ -6044,7 +6135,39 @@
+@@ -6044,7 +6136,39 @@
  		    vc.step, vc.failed ? ", failed" : "", snd_route == 0 ? "speaker" : snd_route == 1 ? "earpiece" : "headphones",
  		    vc.mute ? "off" : "on", ear_step, sa.step, mic.step, amp_level_set, vc_vol_set, vc_vol_status);
  	} else if (strcmp(c, "jack") == 0) {            /* 0335 */
