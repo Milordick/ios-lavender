@@ -17,14 +17,16 @@ This is a port of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) (Red
 | Input | Touch and the power/volume keys |
 | Brightness | The Control Center slider sets the LCD backlight (PM660L WLED), and the backlight turns off with the display. No auto-brightness yet (the light sensor is behind the ADSP) |
 | Battery | Real level, voltage, current, temperature and charging state from the PM660 fuel gauge. A computer's USB port gives 500 mA, and iOS can use more than that |
-| USB | Device mode with a CDC-NCM network function (works with Windows' built-in driver, Linux and macOS): ping, a live kernel log over UDP and remote reboot commands |
+| USB | Device mode with a CDC-NCM network function (works with Windows' built-in driver, Linux and macOS): ping, a live kernel log over UDP and remote reboot commands. On request it appears as an iPhone instead: a computer can pair with it and copy files (AFC); it cannot be activated, and backups fail so far |
 | Watchdog | A Silver core reboots the phone into recovery if the kernel panics or hangs |
-| GPU | Adreno 512 with our own kernel driver and Metal plug-in (`tools/ios/SweetMetal.m`); shaders are compiled on the phone with Mesa's ir3. Core Animation and Maps draw with it. Not everything in Metal works: Metal Performance Shaders, some Core Image effects and multisampling are missing |
+| GPU | Adreno 512 with our own kernel driver and Metal plug-in (`tools/ios/SweetMetal.m`); shaders are compiled on the phone with Mesa's ir3. Core Animation, Maps and web pages draw with it, and compiled compute kernels run. Not everything in Metal works: argument buffers, Metal Performance Shaders, some Core Image effects and multisampling are missing |
 | Clock | Set at start from the PM660's battery-backed clock (boot-arg `rtcoff`) |
-| Audio | Speaker with volume keys and system sounds, the main microphone, and the earpiece, also while recording; iOS switches between speaker and earpiece itself (ADSP, MAX98937 amplifier, PM660L codec). Not yet: headphone jack |
+| Audio | Speaker with volume keys and system sounds, the main microphone, and the earpiece, also while recording; iOS switches between speaker and earpiece itself (ADSP, MAX98937 amplifier, PM660L codec). Headphone jack: plugging in is noticed, music plays on both sides, and a headset's button and microphone work |
+| Cellular | The phone's own modem runs under iOS's CommCenter: SIM, signal bars, incoming and outgoing calls with sound, incoming texts and mobile data. Outgoing texts are held back unless a file on the card allows them (iOS may send paid activation texts by itself). Not settled: calls through headphones |
 | Haptics | Untested: the vibration motor on the test phone is broken, so haptics cannot be checked on this unit for now |
-| Wi-Fi | WCN3990 driven from the kernel, set up from iOS's own Settings: networks are listed and WPA2 networks can be joined. Not yet: joining by itself after a restart, WPA3-only networks, the real MAC address |
-| Not yet | Bluetooth, cellular, camera, flashlight button, motion and light sensors, fingerprint reader, GPS, being seen as an iPhone by a computer |
+| Wi-Fi | WCN3990 driven from the kernel, set up from iOS's own Settings: networks are listed, WPA2 networks can be joined and are joined again after a restart; it uses the phone's own MAC address. Not yet: WPA3-only networks |
+| Not yet | Bluetooth, camera, flashlight button, motion and light sensors, fingerprint reader, GPS |
+| Will not work | Siri's server side and the online content of Podcasts, Weather and Stocks: their servers want proof of a genuine Apple device, which this port does not fake |
 
 The newest kernel patches are on the `lavender-wifi` branch.
 
