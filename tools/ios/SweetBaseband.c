@@ -415,6 +415,98 @@ static int modem_has(uint8_t svc)
     return known[svc];
 }
 
+/*
+ * Data. iOS names only the channel for a connection. This modem also wants the port the channels are on (the IPA),
+ * opened (service 0x2f) and with a packet format (0x1a: raw IP, QMAP both ways) before any channel is bound. That
+ * is done once, by a client of our own; bindings that come earlier wait for it.
+ */
+#define OURS 15u                                /* our client number in those two services */
+static const uint8_t data_port[8] = { 4, 0, 0, 0, 1, 0, 0, 0 };       /* embedded, interface 1 */
+static struct { uint32_t len; uint8_t client, m[64]; } binds[16];
+static int binds_n, data_ready;
+static volatile int data_answer;                /* 1: the answer to our request came */
+
+static uint32_t put_tlv(uint8_t *m, uint32_t at, uint8_t type, const void *v, uint32_t len)
+{
+    m[at] = type;
+    put16(m + at + 1, len);
+    memcpy(m + at + 3, v, len);
+    put16(m + 5, at + 3 + len - 7);
+    return at + 3 + len;
+}
+
+static uint32_t put_tlv32(uint8_t *m, uint32_t at, uint8_t type, uint32_t v) { return put_tlv(m, at, type, &v, 4); }
+
+/* the lock is held */
+static void data_ask(uint8_t svc, const uint8_t *m, uint32_t len)
+{
+    data_answer = 0;
+    (void)kernel_send(OURS << 8 | svc, m, len);
+    for (int i = 0; i < 100 && !data_answer; i++) {
+        pthread_mutex_unlock(&lock);
+        usleep(20000);
+        pthread_mutex_lock(&lock);
+    }
+}
+
+static void *data_setup(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&lock);
+    while (!modem_has(0x2f) || !modem_has(0x1a) || !modem_has(1)) {
+        pthread_mutex_unlock(&lock);
+        usleep(200000);
+        pthread_mutex_lock(&lock);
+    }
+    uint8_t m[128] = { 0, 1, 0, 0x20, 0 }, port[17] = { 1 };
+    static const uint32_t pipes[2] = { 4, 5 };  /* of the IPA: to the modem, from it */
+    memcpy(port + 1, data_port, 8);
+    memcpy(port + 9, pipes, 8);
+    data_ask(0x2f, m, put_tlv(m, 7, 0x11, port, sizeof(port)));
+    m[1] = 2;
+    uint32_t n = put_tlv(m, 7, 0x10, "", 1);    /* no QoS headers */
+    n = put_tlv32(m, n, 0x11, 2);               /* raw IP */
+    n = put_tlv32(m, n, 0x12, 5);               /* QMAP to the modem, */
+    n = put_tlv32(m, n, 0x13, 5);               /* and from it: */
+    n = put_tlv32(m, n, 0x15, 1);               /* one packet at a time */
+    n = put_tlv32(m, n, 0x16, 1504);
+    data_ask(0x1a, m, put_tlv(m, n, 0x17, data_port, 8));
+    data_ready = 1;
+    say("SweetBaseband: the data port is set up, %d bindings waited\n", binds_n);
+    for (int i = 0; i < binds_n; i++) {
+        (void)kernel_send((uint32_t)binds[i].client << 8 | 1, binds[i].m, binds[i].len);
+    }
+    pthread_mutex_unlock(&lock);
+    return NULL;
+}
+
+/* a binding from iOS, completed; the lock is held */
+static int data_bind(uint8_t client, const uint8_t *m, uint32_t len)
+{
+    uint8_t channel = 0, b[64];
+    for (uint32_t i = 7; i + 4 <= len; i += 3u + get16(m + i + 1)) {
+        if (m[i] == 0x10) {
+            return 0;                           /* names a port itself */
+        }
+        channel = m[i] == 0x11 ? m[i + 3] : channel;
+    }
+    memcpy(b, m, 7);
+    uint32_t n = put_tlv(b, 7, 0x10, data_port, 8);
+    n = put_tlv(b, n, 0x11, &channel, 1);
+    n = put_tlv32(b, n, 0x13, 1);
+    say("SweetBaseband: data client %u: channel %u\n", client, channel);
+    if (data_ready) {
+        return kernel_send((uint32_t)client << 8 | 1, b, n);
+    }
+    if (binds_n == (int)(sizeof(binds) / sizeof(binds[0]))) {
+        return 0;
+    }
+    binds[binds_n].client = client;
+    binds[binds_n].len = n;
+    memcpy(binds[binds_n++].m, b, n);
+    return 1;
+}
+
 /* QMUX control; the lock is held */
 static void control(int l, uint8_t client, const uint8_t *m, uint32_t len)
 {
@@ -602,7 +694,8 @@ static int frame(int l, const uint8_t *q, uint32_t len)
     if (svc == 5 && get16(m + 3) == 0x3c) {
         alerts_asked(client, m, len);
     }
-    int sent = svc < 0xe0 && modem_has(svc) && kernel_send((uint32_t)client << 8 | svc, m, len);
+    int sent = svc == 1 && get16(m + 3) == 0xa2 && len < 40 && data_bind(client, m, len);
+    sent = sent || (svc < 0xe0 && modem_has(svc) && kernel_send((uint32_t)client << 8 | svc, m, len));
     if (!sent) {
         if (show[0] != 0) {
             char what[8];
@@ -744,6 +837,20 @@ static void *reader(void *arg)
             }
         }
         pthread_mutex_lock(&lock);
+        if (k == OURS && (svc == 0x2f || svc == 0x1a) && m[0] == 2) {
+            data_answer = 1;
+            pthread_mutex_unlock(&lock);
+            continue;
+        }
+        if (svc == 1 && k != 0 && m[0] == 2 && get16(m + 1) >= 0xff00) {
+            pthread_mutex_unlock(&lock);        /* the answer to the next one */
+            continue;
+        }
+        if (svc == 1 && k != 0 && m[0] == 2 && get16(m + 3) == 0xa2) {
+            /* a binding puts the client on the modem's other SIM: back to the primary one */
+            uint8_t sim[16] = { 0, (uint8_t)k, 0xff, 0xaf, 0 };
+            (void)kernel_send(k << 8 | 1, sim, put_tlv32(sim, 7, 1, 1));
+        }
         if (svc == 0xb && m[0] == 2 && get16(m + 3) == 0x20) {
             sim_file_answer((uint8_t)k, m, total);
         }
@@ -775,6 +882,8 @@ static int open_kernel(void)
         return 0;
     }
     pthread_create(&th, NULL, reader, NULL);
+    pthread_detach(th);
+    pthread_create(&th, NULL, data_setup, NULL);
     pthread_detach(th);
     return 1;
 }
@@ -896,6 +1005,14 @@ static void show_values(const char *format, const uint8_t *b, uint32_t size)
         at += 2 + len;
     }
     out[n < sizeof(out) ? n : sizeof(out) - 1] = 0;
+    /* seven digits in a row can be a phone number, a SIM card or a subscriber: never shown */
+    for (char *p = out; *p != 0;) {
+        size_t d = strspn(p, "0123456789");
+        if (d >= 7) {
+            memset(p, '#', d);
+        }
+        p += d ? d : 1;
+    }
     say("val %.60s:%s\n", format, out);
 }
 
