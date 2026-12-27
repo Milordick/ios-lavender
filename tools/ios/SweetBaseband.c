@@ -656,7 +656,7 @@ static void alerts_answer(uint8_t client, uint8_t *m, uint32_t len)
 static int held_back(uint8_t svc, const uint8_t *m, uint32_t len)
 {
     uint16_t msg = len >= 7 ? get16(m + 3) : 0;
-    return ((svc == 5 && (msg == 0x20 || msg == 0x42)) || (svc == 9 && msg == 0x20)) && access(SEND_OK, F_OK) != 0;
+    return svc == 5 && (msg == 0x20 || msg == 0x42) && access(SEND_OK, F_OK) != 0;
 }
 
 static int frame(int l, const uint8_t *q, uint32_t len)
@@ -676,9 +676,23 @@ static int frame(int l, const uint8_t *q, uint32_t len)
         say("SweetBaseband: service %#x: client %u is not known\n", svc, client);
         return 0;
     }
+    if (svc == 9) {                             /* which messages, never what is in them */
+        say("SweetBaseband: voice/%u, asks %#x, %u bytes\n", client, get16(m + 3), len);
+        if ((get16(m + 3) == 0x44 || get16(m + 3) == 3) && len >= 11) {        /* which SIM, and what to tell */
+            say("SweetBaseband:   %02x = %02x\n", m[7], m[10]);
+        }
+    }
     if (held_back(svc, m, len)) {
         uint8_t r[14] = { 2, m[1], m[2], m[3], m[4], 7, 0, 2, 4, 0, 1, 0, 0x52, 0 };    /* access denied */
-        say("SweetBaseband: a %s was held back (no %s)\n", svc == 5 ? "text" : "call", SEND_OK);
+        say("SweetBaseband: a text was held back (no %s)\n", SEND_OK);
+        deliver(l, svc, client, r, sizeof(r));
+        return 1;
+    }
+    if (svc == 9 && get16(m + 3) == 0x44) {
+        /* "Only this SIM's calls": bound after the modem was told which SIM slot is the primary one, a client hears of no
+         * call; without a binding it hears of them all, and there is one SIM. */
+        uint8_t r[14] = { 2, m[1], m[2], m[3], m[4], 7, 0, 2, 4, 0, 0, 0, 0, 0 };
+        (void)kernel_send((uint32_t)client << 8 | svc, NULL, 0);        /* nor one left from the number's last user */
         deliver(l, svc, client, r, sizeof(r));
         return 1;
     }
@@ -847,7 +861,8 @@ static void call_states(const uint8_t *m, uint32_t total)
             continue;
         }
         for (uint32_t c = 0; c < m[i + 3] && 1 + 7 * (c + 1) <= len; c++) {
-            on |= m[i + 4 + 7 * c + 1] == 3;    /* seven bytes a call: its number in the modem, its state, ... */
+            uint8_t state = m[i + 4 + 7 * c + 1];       /* seven bytes a call: its number in the modem, its state, ... */
+            on |= state == 3 || state == 4 || state == 5;       /* talking; or ours goes out: the network's ringing tone */
         }
     }
     call_change(on ? (call_flags & 2) | 1 : 0); /* a new call starts with its microphone on */
@@ -908,6 +923,17 @@ static void *reader(void *arg)
         }
         if (svc == 5 && m[0] == 4) {            /* never what is in it */
             say("SweetBaseband: texts, tells %#x: %u bytes, client %u\n", get16(m + 3), total, k);
+        }
+        if (svc == 9) {
+            uint16_t bad = 0;
+            for (uint32_t i = 7; m[0] == 2 && i + 7 <= total; i += 3u + get16(m + i + 1)) {
+                if (m[i] == 2) {
+                    bad = get16(m + i + 5);
+                    break;
+                }
+            }
+            say("SweetBaseband: voice/%u, %s %#x, %u bytes, error %#x%s\n", k, m[0] == 4 ? "tells" : "answers", get16(m + 3), total, bad,
+                k != 0 && owner[svc][k] ? "" : ", for all or nobody");
         }
         if (svc == 9 && ((m[0] == 4 && get16(m + 3) == 0x2e) || (m[0] == 2 && get16(m + 3) == 0x2f))) {
             call_states(m, total);

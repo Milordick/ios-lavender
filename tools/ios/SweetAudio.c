@@ -431,16 +431,25 @@ control(ObjID o, const Addr *a, UInt32 qsize, const void *q, UInt32 room, UInt32
 	return kUnknown;
 }
 
-/* tells the kernel, if it is connected; start_io() does it otherwise */
+
+/* tells the kernel, also when nothing plays: a call's sound does not come through here, but it follows. With gLock held */
 static void
 send_output(void)
 {
 	UInt32 r = gOut;
+	const int only = !gConn && gRunning == 0;
+	if (only) {
+		connect_kernel();
+	}
 	if (gConn) {
 		kern_return_t e = IOConnectCallStructMethod(gConn, 4, &r, sizeof(r), NULL, NULL);
 		if (e) {
 			say("output %u: %#x", r, e);
 		}
+	}
+	if (only && gConn) {
+		say("output: %s", kOutName[r]);
+		disconnect_kernel();
 	}
 }
 
