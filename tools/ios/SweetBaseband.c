@@ -621,7 +621,7 @@ static void control(int l, uint8_t client, const uint8_t *m, uint32_t len)
     deliver(l, 0, client, r, n);
 }
 
-/* may this go out? texts: raw send, send from memory; calls: dial */
+/* may this go out? texts: raw send, send from memory (not the "got it" for one that came, 0x37); calls: dial */
 /*
  * "Set broadcast activation" with 0: no emergency alerts by cell broadcast (the carrier's bundle has none). The
  * modem refuses it, alerts being off already, and iOS then never calls texts ready. Such a refusal is told as
@@ -655,7 +655,7 @@ static void alerts_answer(uint8_t client, uint8_t *m, uint32_t len)
 static int held_back(uint8_t svc, const uint8_t *m, uint32_t len)
 {
     uint16_t msg = len >= 7 ? get16(m + 3) : 0;
-    return ((svc == 5 && (msg == 0x20 || msg == 0x42 || msg == 0x37)) || (svc == 9 && msg == 0x20)) && access(SEND_OK, F_OK) != 0;
+    return ((svc == 5 && (msg == 0x20 || msg == 0x42)) || (svc == 9 && msg == 0x20)) && access(SEND_OK, F_OK) != 0;
 }
 
 static int frame(int l, const uint8_t *q, uint32_t len)
