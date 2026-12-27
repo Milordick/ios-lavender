@@ -3,6 +3,7 @@
  * fragment function with swcomp and print the draw state swc_emit_draw makes,
  * one PM4 packet a line, so the port can be read before the phone runs it.
  *   swctest LIB.metallib VSNAME FS.bc|LIB FSNAME
+ *   swctest cs LIB NAME        (a kernel and its dispatch)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,9 +28,73 @@ slurp(const char *p, size_t *n)
 	return b;
 }
 
+static int
+dump(const uint32_t *out, uint32_t n)
+{
+	printf("%u dwords\n", n);
+	for (uint32_t i = 0; i < n;) {
+		uint32_t h = out[i], cnt;
+		if ((h >> 28) == 4) {
+			cnt = h & 0x7f;
+			printf("pkt4 %05x x%u:", (h >> 8) & 0x3ffff, cnt);
+		} else if ((h >> 28) == 7) {
+			cnt = h & 0x3fff;
+			printf("pkt7 op %u x%u:", (h >> 16) & 0x7f, cnt);
+		} else {
+			printf("?? %08x\n", h);
+			return 1;
+		}
+		for (uint32_t k = 1; k <= cnt && k <= 64; k++) {
+			printf(" %08x", out[i + k]);
+		}
+		printf("%s\n", cnt > 64 ? " ..." : "");
+		i += 1 + cnt;
+	}
+	return 0;
+}
+
+/* swctest cs LIB NAME: a kernel, and its dispatch of 4 x 2 groups of 16 x 4 threads */
+static int
+kernel(const char *lib, const char *name)
+{
+	char err[200], t[200];
+	size_t n;
+	void *l = slurp(lib, &n);
+	struct swc_shader *s = l ? swc_shader_new(l, n, name, NULL, 0, 512, err, sizeof(err)) : NULL;
+	if (!s) {
+		printf("%s: %s\n", name, l ? err : "no file");
+		return 1;
+	}
+	swc_shader_info(s, t, sizeof(t));
+	printf("%s: %s, images %x, threadgroup memory %u\n", name, t, swc_shader_images(s), swc_shader_threadgroup(s));
+	static struct swc_bindings b;
+	const struct swc_sampler_desc sd = { .min_filter = 1, .mag_filter = 1, .anisotropy = 1 };
+	for (unsigned i = 0; i < SWC_BUFS; i++) {
+		b.buf[i] = (struct swc_buf) { 0x100000000ull + 0x1000000ull * i, 0x12340 };
+	}
+	for (unsigned i = 0; i < SWC_TEXS; i++) {
+		b.tex[i] = (struct swc_texture) { 0x400000000ull + 0x100000u * i, 256, 128, 1024, 80 };
+		swc_sampler_state(&sd, &b.samp[i]);
+	}
+	const struct swc_dispatch d = { { 4, 2, 1 }, { 16, 4, 1 }, { 256 } };
+	uint32_t w[SWC_RT_WORDS];
+	static uint32_t out[8192];
+	int rt = swc_runtime(s, &d, &b, w);
+	printf("runtime words: %s, order bits %x\n", rt ? "yes" : "no", rt ? w[24] : 0);
+	uint32_t m = swc_emit_compute(s, 0x300000000ull, &d, &b, 0x600000000ull, 0x500000000ull, out, 8192, err, sizeof(err));
+	if (!m) {
+		printf("emit: %s\n", err);
+		return 1;
+	}
+	return dump(out, m);
+}
+
 int
 main(int argc, char **argv)
 {
+	if (argc == 4 && strcmp(argv[1], "cs") == 0) {
+		return kernel(argv[2], argv[3]);
+	}
 	if (argc < 5) {
 		fprintf(stderr, "usage: swctest VSLIB VSNAME FSLIB FSNAME\n");
 		return 2;
@@ -111,24 +176,5 @@ main(int argc, char **argv)
 		printf("emit: %s\n", err);
 		return 1;
 	}
-	printf("%u dwords\n", n);
-	for (uint32_t i = 0; i < n;) {
-		uint32_t h = out[i], cnt;
-		if ((h >> 28) == 4) {
-			cnt = h & 0x7f;
-			printf("pkt4 %05x x%u:", (h >> 8) & 0x3ffff, cnt);
-		} else if ((h >> 28) == 7) {
-			cnt = h & 0x3fff;
-			printf("pkt7 op %u x%u:", (h >> 16) & 0x7f, cnt);
-		} else {
-			printf("?? %08x\n", h);
-			return 1;
-		}
-		for (uint32_t k = 1; k <= cnt && k <= 64; k++) {
-			printf(" %08x", out[i + k]);
-		}
-		printf("%s\n", cnt > 64 ? " ..." : "");
-		i += 1 + cnt;
-	}
-	return 0;
+	return dump(out, n);
 }

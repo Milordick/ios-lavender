@@ -135,6 +135,21 @@ int swc_vertex_format(uint32_t mtl, struct swc_vattr *a);
 uint32_t swc_emit_draw(const struct swc_shader *vs, const struct swc_shader *fs, uint64_t vs_code, uint64_t fs_code,
     const struct swc_vattr *attrs, unsigned nattrs, const struct swc_draw *dr, const struct swc_bindings *vb, const struct swc_bindings *fb,
     uint64_t zeros, uint32_t *out, uint32_t cap, char *err, size_t errlen);
+
+/* a kernel's dispatch: groups, threads a group, the lengths of the [[threadgroup(n)]] arguments */
+struct swc_dispatch {
+	uint32_t groups[3], local[3];
+	uint32_t tg_length[8];
+};
+enum { SWC_GROUP_THREADS = 512, SWC_GROUP_BYTES = 32768, SWC_RT_WORDS = 32 };
+/* 1: the kernel wants a constant buffer with these words at `runtime' (what only the dispatch knows); 0: none */
+int swc_runtime(const struct swc_shader *s, const struct swc_dispatch *d, const struct swc_bindings *b, uint32_t w[SWC_RT_WORDS]);
+uint32_t swc_shader_images(const struct swc_shader *s);                 /* the texture slots it writes, a bit each */
+uint32_t swc_shader_buffers(const struct swc_shader *s);                /* how many buffer slots it may write */
+uint32_t swc_shader_threadgroup(const struct swc_shader *s);            /* bytes of threadgroup memory it declares itself */
+/* the whole dispatch as PM4: program, constants, textures, buffers, images, the start and the wait; 0 on error */
+uint32_t swc_emit_compute(const struct swc_shader *s, uint64_t code, const struct swc_dispatch *d, const struct swc_bindings *b, uint64_t runtime,
+    uint64_t zeros, uint32_t *out, uint32_t cap, char *err, size_t errlen);
 #ifdef __cplusplus
 }
 #endif

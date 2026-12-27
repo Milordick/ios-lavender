@@ -201,6 +201,7 @@ swc_compile(const void *lib, size_t size, const char *entry, const struct swc_co
 	v->type = shader->type;
 	v->compiler = compiler;
 	v->const_state = rzalloc_size(v, sizeof(*v->const_state));
+	v->const_state->consts_ubo.idx = -1;    /* none: 0 took [[buffer(0)]] for the shader's own constants */
 	shader->variants = v;
 	shader->variant_count = 1;
 	if (ir3_compile_shader_nir(compiler, shader, v)) {
@@ -264,6 +265,13 @@ struct swc_shader {
 	uint8_t dim[SWC_TEXS];                  /* enum glsl_sampler_dim */
 	uint32_t arrays;                        /* the slots read as arrays */
 	uint32_t zflags;                        /* swc_shader_depth */
+	/* a kernel's: */
+	uint32_t ssbos, imgs;                   /* buffers written (or read) as SSBOs: slots 0..ssbos-1; the images used, a bit each */
+	uint8_t idim[SWC_TEXS];                 /* enum glsl_sampler_dim of an image */
+	uint32_t iarrays;
+	int rt;                                 /* the constant buffer of what only the dispatch knows (swc_runtime); -1: none */
+	uint32_t tg_base, tg_args, tg_static;   /* threadgroup memory: where [[threadgroup(0)]] starts, how many such arguments */
+	uint32_t naddr, addr[8];                /* the buffers whose addresses the shader compares */
 };
 
 /* a function's module: the library's own bytes, for a bare module */
@@ -447,6 +455,59 @@ whole_words(nir_intrinsic_op op, uint8_t bytes, uint8_t bits, uint32_t mul, uint
  * shaders declare every texture and buffer, and the function constants decide which are used.
  */
 static int
+kernel_intrinsic(nir_intrinsic_instr *in, struct swc_shader *s, char *err, size_t errlen)
+{
+	const char *n = nir_intrinsic_infos[in->intrinsic].name;
+	if (strstr(n, "image")) {
+		if (strstr(n, "bindless") || !nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]) >= SWC_TEXS) {
+			snprintf(err, errlen, "%s of a texture chosen at run time: not served", n);
+			return 1;
+		}
+		unsigned i = nir_src_as_uint(in->src[0]);
+		s->imgs |= 1u << i;
+		s->idim[i] = (uint8_t)nir_intrinsic_image_dim(in);
+		s->iarrays |= (uint32_t)nir_intrinsic_image_array(in) << i;
+		if (s->idim[i] != GLSL_SAMPLER_DIM_2D && s->idim[i] != GLSL_SAMPLER_DIM_3D && s->idim[i] != GLSL_SAMPLER_DIM_1D) {
+			snprintf(err, errlen, "%s of a texture that is not 1D, 2D or 3D: not served", n);
+			return 1;
+		}
+		return 0;
+	}
+	/* no lane-to-lane operations: ir3 has them for later GPUs only */
+	static const char *const no[] = { "global", "subgroup", "reduce", "scan", "ballot", "vote", "shuffle", "quad_", "scratch", "invocation" };
+	for (unsigned i = 0; i < ARRAY_SIZE(no); i++) {
+		if (strstr(n, no[i]) && !strstr(n, "local_invocation") && !strstr(n, "global_invocation") && !strstr(n, "load_global_size")) {
+			snprintf(err, errlen, "uses %s: not served", n);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/*
+ * What only the dispatch knows, for a kernel: words 0..23 as nir_air.h's
+ * RUNTIME CONSTANTS, word 24 a bit for each image whose pixels lie blue
+ * first (BGRA8Unorm): a5xx's image descriptor has no component order, so the
+ * shader turns red and blue around itself.
+ */
+enum { RT_WORDS = 32, RT_BGR = 24 };
+static bool
+image_order(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+	const struct swc_shader *s = data;
+	if (in->intrinsic != nir_intrinsic_image_store || !nir_src_is_const(in->src[0]) || nir_src_bit_size(in->src[3]) < 16 ||
+	    in->src[3].ssa->num_components != 4) {
+		return false;
+	}
+	b->cursor = nir_before_instr(&in->instr);
+	nir_def *w = nir_load_ubo(b, 1, 32, nir_imm_int(b, s->rt), nir_imm_int(b, 4 * RT_BGR), .align_mul = 4, .range_base = 4 * RT_BGR, .range = 4);
+	nir_def *c = in->src[3].ssa, *t = nir_ine_imm(b, nir_iand_imm(b, w, 1u << nir_src_as_uint(in->src[0])), 0);
+	nir_src_rewrite(&in->src[3], nir_vec4(b, nir_bcsel(b, t, nir_channel(b, c, 2), nir_channel(b, c, 0)), nir_channel(b, c, 1),
+	    nir_bcsel(b, t, nir_channel(b, c, 0), nir_channel(b, c, 2)), nir_channel(b, c, 3)));
+	return true;
+}
+
+static int
 unserved(nir_shader *nir, struct swc_shader *s, char *err, size_t errlen)
 {
 	nir_foreach_function_impl(impl, nir) {
@@ -486,6 +547,12 @@ unserved(nir_shader *nir, struct swc_shader *s, char *err, size_t errlen)
 					continue;
 				}
 				if (instr->type != nir_instr_type_intrinsic) {
+					continue;
+				}
+				if (nir->info.stage == MESA_SHADER_COMPUTE) {
+					if (kernel_intrinsic(nir_instr_as_intrinsic(instr), s, err, errlen)) {
+						return 1;
+					}
 					continue;
 				}
 				const char *n = nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic].name;
@@ -746,14 +813,53 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 	NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
 	NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out, ir3_glsl_type_size,
 	    nir_lower_io_use_interpolated_input_intrinsics);
+	struct swc_shader slots;
+	memset(&slots, 0, sizeof(slots));
+	slots.null_tex = -1;
+	slots.fetch = -1;
+	slots.rt = info.threadgroup_bases_ubo ? (int)info.threadgroup_bases_ubo - 1 : -1;
+	if (stage == MESA_SHADER_COMPUTE) {
+		/*
+		 * Metal gives the group's size with the dispatch. ir3 would take
+		 * a size it does not know for more than 512 threads and pair the
+		 * waves; swc_emit_compute refuses such groups, so it is told of
+		 * a small one. The shader reads the real size as a parameter.
+		 */
+		slots.tg_base = info.threadgroup_arg_base;
+		slots.tg_args = info.has_threadgroup_arg ? MAX2(info.num_threadgroup_args, 1) : 0;
+		slots.tg_static = nir->info.shared_size;
+		slots.naddr = MIN2(info.num_runtime_addresses, 8);
+		memcpy(slots.addr, info.runtime_address_bindings, sizeof(slots.addr));
+		if (nir->info.num_images) {
+			if (slots.rt < 0) {
+				slots.rt = nir->info.num_ubos;
+			}
+			bool any = false;
+			NIR_PASS(any, nir, nir_shader_intrinsics_pass, image_order, nir_metadata_control_flow, &slots);
+			if (any) {
+				nir->info.num_ubos = MAX2(nir->info.num_ubos, slots.rt + 1);
+			} else if (!info.threadgroup_bases_ubo) {
+				slots.rt = -1;
+			}
+		}
+		if (nir->info.num_ubos > SWC_BUFS + 2 || nir->info.num_ssbos > SWC_BUFS) {
+			snprintf(err, errlen, "%u constant and %u other buffers: not served", nir->info.num_ubos, nir->info.num_ssbos);
+			ralloc_free(mem);
+			return NULL;
+		}
+	}
 	const struct ir3_shader_nir_options nopts = { 0 };
-	ir3_nir_lower_io_to_temporaries(nir);
+	if (stage != MESA_SHADER_COMPUTE) {
+		ir3_nir_lower_io_to_temporaries(nir);
+	}
 	if (stage == MESA_SHADER_VERTEX) {
 		NIR_PASS(_, nir, nir_shader_intrinsics_pass, widen_output, nir_metadata_control_flow, NULL);
 	}
 	ir3_finalize_nir(compiler, &nopts, nir);
 	bool ubos = false;
-	NIR_PASS(ubos, nir, nir_shader_intrinsics_pass, ssbo_read_as_ubo, nir_metadata_control_flow, nir);
+	if (stage != MESA_SHADER_COMPUTE) {     /* a kernel may read what it wrote */
+		NIR_PASS(ubos, nir, nir_shader_intrinsics_pass, ssbo_read_as_ubo, nir_metadata_control_flow, nir);
+	}
 	if (ubos) {
 		const nir_lower_mem_access_bit_sizes_options words = { .callback = whole_words, .modes = nir_var_mem_ubo };
 		NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &words);
@@ -765,10 +871,6 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 	if (stage == MESA_SHADER_FRAGMENT) {
 		nir->info.fs.needs_quad_helper_invocations = wants_quads(nir);
 	}
-	struct swc_shader slots;
-	memset(&slots, 0, sizeof(slots));
-	slots.null_tex = -1;
-	slots.fetch = -1;
 	if (stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_fbfetch_output && !fetch_as_texture(nir, &slots.fetch)) {
 		snprintf(err, errlen, "reads the render target, and no texture slot is free (or it is not target 0): not served");
 		ralloc_free(mem);
@@ -804,6 +906,11 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 		}
 		slots.inlines |= 1u << r->index;
 	}
+	if (stage == MESA_SHADER_COMPUTE) {
+		slots.ssbos = nir->info.num_ssbos;
+		nir->info.workgroup_size_variable = false;
+		nir->info.workgroup_size[0] = nir->info.workgroup_size[1] = nir->info.workgroup_size[2] = 1;
+	}
 	struct ir3_shader *shader = rzalloc_size(mem, sizeof(*shader));
 	shader->compiler = compiler;
 	shader->type = stage;
@@ -813,6 +920,13 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 	v->type = shader->type;
 	v->compiler = compiler;
 	v->const_state = rzalloc_size(v, sizeof(*v->const_state));
+	v->const_state->consts_ubo.idx = -1;    /* none: 0 took [[buffer(0)]] for the shader's own constants */
+	v->num_ssbos = nir->info.num_ssbos;     /* the rest of Mesa's alloc_variant that a5xx looks at */
+	v->num_ibos = nir->info.num_ssbos + nir->info.num_images;
+	if (stage == MESA_SHADER_FRAGMENT) {
+		v->fs.early_fragment_tests = nir->info.fs.early_fragment_tests;
+		v->fs.color_is_dual_source = nir->info.fs.color_is_dual_source;
+	}
 	shader->variants = v;
 	shader->variant_count = 1;
 	if (ir3_compile_shader_nir(compiler, shader, v)) {
@@ -1107,7 +1221,7 @@ struct stage {
 static uint32_t
 sb_of(const struct ir3_shader_variant *v)
 {
-	return v->type == MESA_SHADER_VERTEX ? SB4_VS_SHADER : SB4_FS_SHADER;
+	return v->type == MESA_SHADER_COMPUTE ? SB4_CS_SHADER : v->type == MESA_SHADER_VERTEX ? SB4_VS_SHADER : SB4_FS_SHADER;
 }
 
 static void
@@ -1471,10 +1585,9 @@ const_indirect(struct ring *ring, const struct ir3_shader_variant *v, uint32_t r
 /* One stage's constants: zeros over constlen first (driver params and anything not supplied read 0), then the UBO
  * ranges ir3 pushed (from the bound buffers, or the shader's own constant data), the UBO pointers, the immediates. */
 static int
-stage_consts(struct ring *ring, const struct ir3_shader_variant *v, uint64_t code, const struct swc_buf *bufs, const struct swc_draw *dr,
-    char *err, size_t errlen)
+stage_consts(struct ring *ring, const struct ir3_shader_variant *v, uint64_t code, const struct swc_buf *bufs, unsigned nbufs,
+    const struct swc_draw *dr, char *err, size_t errlen)
 {
-	const unsigned nbufs = SWC_BUFS;
 	const struct ir3_const_state *cs = ir3_const_state(v);
 	const struct ir3_ubo_analysis_state *state = &cs->ubo_state;
 	if (v->constlen == 0) {
@@ -1542,6 +1655,32 @@ stage_consts(struct ring *ring, const struct ir3_shader_variant *v, uint64_t cod
 	return 0;
 }
 
+/* a texture's descriptor (Mesa fd5_texture.c, MIT) */
+static int
+tex_desc(struct ring *ring, const struct swc_texture *t, unsigned dim, int array)
+{
+	const struct texfmt *f = texfmt_of(t->format);
+	int cube = dim == GLSL_SAMPLER_DIM_CUBE, vol = dim == GLSL_SAMPLER_DIM_3D || cube || array;
+	if (!t->gpu || !f || (t->pitch & 31) || (t->gpu & 31) || (vol && (t->layer == 0 || (t->layer & 4095))) || (cube && t->depth != 6)) {
+		return -1;
+	}
+	OUT_RING(ring, A5XX_TEX_CONST_0_FMT(f->tfmt) | COND(f->srgb, A5XX_TEX_CONST_0_SRGB) |
+	    A5XX_TEX_CONST_0_TILE_MODE(t->format >= 250 ? TILE5_3 : TILE5_LINEAR)     /* depth is always in tiles (boot 406) */ |
+	    A5XX_TEX_CONST_0_MIPLVLS(t->levels > 1 ? t->levels - 1 : 0) | A5XX_TEX_CONST_0_SWIZ_X(f->swiz[0]) |
+	    A5XX_TEX_CONST_0_SWIZ_Y(f->swiz[1]) | A5XX_TEX_CONST_0_SWIZ_Z(f->swiz[2]) | A5XX_TEX_CONST_0_SWIZ_W(f->swiz[3]));
+	OUT_RING(ring, A5XX_TEX_CONST_1_WIDTH(t->width) | A5XX_TEX_CONST_1_HEIGHT(t->height));
+	OUT_RING(ring, A5XX_TEX_CONST_2_PITCH(t->pitch) |
+	    A5XX_TEX_CONST_2_TYPE(cube ? A5XX_TEX_CUBE : dim == GLSL_SAMPLER_DIM_3D ? A5XX_TEX_3D : dim == GLSL_SAMPLER_DIM_1D ? A5XX_TEX_1D : A5XX_TEX_2D));
+	OUT_RING(ring, (vol && !cube && !array ? A5XX_TEX_CONST_3_MIN_LAYERSZ(t->layer) : 0) |
+	    (vol ? A5XX_TEX_CONST_3_ARRAY_PITCH(t->layer) : 0));
+	OUT_RING(ring, (uint32_t)t->gpu);
+	OUT_RING(ring, (uint32_t)(t->gpu >> 32) | A5XX_TEX_CONST_5_DEPTH(cube ? t->depth / 6 : vol ? t->depth : 1));
+	for (int k = 6; k < 12; k++) {
+		OUT_RING(ring, 0);
+	}
+	return 0;
+}
+
 /*
  * One stage's samplers and textures (Mesa fd5_emit.c emit_textures, fd5_texture.c, MIT). Slots below the highest
  * used one that the shader does not read are zeros, as Mesa's dummies.
@@ -1549,7 +1688,7 @@ stage_consts(struct ring *ring, const struct ir3_shader_variant *v, uint64_t cod
 static int
 stage_textures(struct ring *ring, const struct swc_shader *s, const struct swc_bindings *b, uint64_t zeros, char *err, size_t errlen)
 {
-	uint32_t sb = s->stage == 0 ? SB4_VS_TEX : SB4_FS_TEX;
+	uint32_t sb = s->stage == 0 ? SB4_VS_TEX : s->stage == 1 ? SB4_FS_TEX : SB4_CS_TEX;
 	unsigned nt = util_last_bit(s->texs), ns = util_last_bit(s->samps);
 	if (ns) {
 		OUT_PKT7(ring, CP_LOAD_STATE4, 3 + 4 * ns);
@@ -1579,37 +1718,21 @@ stage_textures(struct ring *ring, const struct swc_shader *s, const struct swc_b
 		for (unsigned i = 0; i < nt; i++) {
 			const struct swc_texture null = { zeros, 1, 1, 64, 70, 1, 4096 };
 			const struct swc_texture *t = (int)i == s->null_tex ? &null : &b->tex[i];
-			const struct texfmt *f = texfmt_of(t->format);
 			if (!(s->texs >> i & 1)) {
 				for (int k = 0; k < 12; k++) {
 					OUT_RING(ring, 0);
 				}
 				continue;
 			}
-			int cube = s->dim[i] == GLSL_SAMPLER_DIM_CUBE, vol = s->dim[i] == GLSL_SAMPLER_DIM_3D || cube || (s->arrays >> i & 1);
-			if (!t->gpu || !f || (t->pitch & 31) || (t->gpu & 31) || (vol && (t->layer == 0 || (t->layer & 4095))) || (cube && t->depth != 6)) {
+			if (tex_desc(ring, t, s->dim[i], s->arrays >> i & 1)) {
 				snprintf(err, errlen, "stage %d reads texture %u: %s", s->stage, i,
 				    t->gpu ? "its format or layout is not served" : "none bound");
 				return -1;
 			}
-			OUT_RING(ring, A5XX_TEX_CONST_0_FMT(f->tfmt) | COND(f->srgb, A5XX_TEX_CONST_0_SRGB) |
-			    A5XX_TEX_CONST_0_TILE_MODE(t->format >= 250 ? TILE5_3 : TILE5_LINEAR)     /* depth is always in tiles (boot 406) */ |
-			    A5XX_TEX_CONST_0_MIPLVLS(t->levels > 1 ? t->levels - 1 : 0) | A5XX_TEX_CONST_0_SWIZ_X(f->swiz[0]) |
-			    A5XX_TEX_CONST_0_SWIZ_Y(f->swiz[1]) | A5XX_TEX_CONST_0_SWIZ_Z(f->swiz[2]) | A5XX_TEX_CONST_0_SWIZ_W(f->swiz[3]));
-			OUT_RING(ring, A5XX_TEX_CONST_1_WIDTH(t->width) | A5XX_TEX_CONST_1_HEIGHT(t->height));
-			OUT_RING(ring, A5XX_TEX_CONST_2_PITCH(t->pitch) |
-			    A5XX_TEX_CONST_2_TYPE(cube ? A5XX_TEX_CUBE : s->dim[i] == GLSL_SAMPLER_DIM_3D ? A5XX_TEX_3D : s->dim[i] == GLSL_SAMPLER_DIM_1D ? A5XX_TEX_1D : A5XX_TEX_2D));
-			OUT_RING(ring, (vol && !cube && !(s->arrays >> i & 1) ? A5XX_TEX_CONST_3_MIN_LAYERSZ(t->layer) : 0) |
-			    (vol ? A5XX_TEX_CONST_3_ARRAY_PITCH(t->layer) : 0));
-			OUT_RING(ring, (uint32_t)t->gpu);
-			OUT_RING(ring, (uint32_t)(t->gpu >> 32) | A5XX_TEX_CONST_5_DEPTH(cube ? t->depth / 6 : vol ? t->depth : 1));
-			for (int k = 6; k < 12; k++) {
-				OUT_RING(ring, 0);
-			}
 		}
 	}
-	OUT_PKT4(ring, s->stage == 0 ? REG_A5XX_TPL1_VS_TEX_COUNT : REG_A5XX_TPL1_FS_TEX_COUNT, 1);
-	OUT_RING(ring, nt);
+	OUT_PKT4(ring, s->stage == 0 ? REG_A5XX_TPL1_VS_TEX_COUNT : s->stage == 1 ? REG_A5XX_TPL1_FS_TEX_COUNT : REG_A5XX_TPL1_CS_TEX_COUNT, 1);
+	OUT_RING(ring, s->imgs ? ~0u : nt);
 	return 0;
 }
 
@@ -1650,14 +1773,256 @@ swc_emit_draw(const struct swc_shader *vs, const struct swc_shader *fs, uint64_t
 	OUT_RING(&r, (uint32_t)dr->base_vertex);
 	OUT_RING(&r, dr->base_instance);                /* VFD_INSTANCE_START_OFFSET */
 	if (vertex_bufs(&r, vs->v, attrs, nattrs, err, errlen) ||
-	    stage_consts(&r, vs->v, vs_code, vb->buf, dr, err, errlen) ||
-	    stage_consts(&r, fs->v, fs_code, fb->buf, NULL, err, errlen) ||
+	    stage_consts(&r, vs->v, vs_code, vb->buf, SWC_BUFS, dr, err, errlen) ||
+	    stage_consts(&r, fs->v, fs_code, fb->buf, SWC_BUFS, NULL, err, errlen) ||
 	    stage_textures(&r, vs, vb, zeros, err, errlen) ||
 	    stage_textures(&r, fs, fb, zeros, err, errlen)) {
 		return 0;
 	}
 	if (r.over) {
 		snprintf(err, errlen, "draw state needs %u dwords, room for %u", r.n, cap);
+		return 0;
+	}
+	return r.n;
+}
+
+/* ---- kernels (Mesa fd5_compute.c, fd5_emit.c emit_ssbos, fd5_image.c, MIT; the phone's own lessons: sg_dispatch) ---- */
+
+int
+swc_runtime(const struct swc_shader *s, const struct swc_dispatch *d, const struct swc_bindings *b, uint32_t w[SWC_RT_WORDS])
+{
+	_Static_assert(SWC_RT_WORDS == RT_WORDS, "runtime words");
+	if (s->rt < 0) {
+		return 0;
+	}
+	memset(w, 0, 4 * RT_WORDS);
+	uint32_t at = s->tg_base;
+	for (uint32_t i = 0; i < s->tg_args && i < 8; i++) {
+		if (i) {
+			w[i - 1] = at;
+		}
+		at += (d->tg_length[i] + 15) & ~15u;
+	}
+	for (uint32_t i = 0; i < s->naddr; i++) {
+		uint64_t a = s->addr[i] < SWC_BUFS ? b->buf[s->addr[i]].gpu : 0;
+		w[8 + 2 * i] = (uint32_t)a;
+		w[9 + 2 * i] = (uint32_t)(a >> 32);
+	}
+	for (uint32_t i = 0; i < SWC_TEXS; i++) {
+		const struct texfmt *f = s->imgs >> i & 1 ? texfmt_of(b->tex[i].format) : NULL;
+		if (f && f->swiz[0] == A5XX_TEX_Z) {
+			w[RT_BGR] |= 1u << i;
+		}
+	}
+	return 1;
+}
+
+uint32_t
+swc_shader_images(const struct swc_shader *s)
+{
+	return s->imgs;
+}
+
+uint32_t
+swc_shader_buffers(const struct swc_shader *s)
+{
+	return s->ssbos;
+}
+
+uint32_t
+swc_shader_threadgroup(const struct swc_shader *s)
+{
+	return s->tg_static;
+}
+
+uint32_t
+swc_emit_compute(const struct swc_shader *s, uint64_t code, const struct swc_dispatch *d, const struct swc_bindings *b, uint64_t runtime,
+    uint64_t zeros, uint32_t *out, uint32_t cap, char *err, size_t errlen)
+{
+	const uint32_t *l = d->local, *g = d->groups;
+	uint64_t threads = (uint64_t)l[0] * l[1] * l[2];
+	if (!s || s->stage != 2) {
+		snprintf(err, errlen, "needs a kernel function");
+		return 0;
+	}
+	if (threads == 0 || threads > SWC_GROUP_THREADS || !g[0] || !g[1] || !g[2] || g[0] > 0xffff || g[1] > 0xffff || g[2] > 0xffff) {
+		snprintf(err, errlen, "%u x %u x %u groups of %u x %u x %u: not served", g[0], g[1], g[2], l[0], l[1], l[2]);
+		return 0;
+	}
+	uint32_t shared = MAX2(s->tg_static, s->tg_base);
+	for (uint32_t i = 0; i < s->tg_args && i < 8; i++) {
+		shared += (d->tg_length[i] + 15) & ~15u;
+	}
+	if (shared > SWC_GROUP_BYTES) {
+		snprintf(err, errlen, "%u bytes of threadgroup memory: not served", shared);
+		return 0;
+	}
+	const struct ir3_shader_variant *v = s->v;
+	struct ring r = { out, 0, cap, 0 }, *ring = &r;
+	unsigned instrlen = v->instrlen > 32 ? 0 : v->instrlen;
+	uint32_t wgid = regid(63, 0), lid = regid(63, 0);
+	for (unsigned i = 0; i < v->inputs_count; i++) {
+		if (v->inputs[i].sysval && v->inputs[i].slot == SYSTEM_VALUE_WORKGROUP_ID) {
+			wgid = v->inputs[i].regid;
+		} else if (v->inputs[i].sysval && v->inputs[i].slot == SYSTEM_VALUE_LOCAL_INVOCATION_ID) {
+			lid = v->inputs[i].regid;
+		}
+	}
+	OUT_PKT4(ring, REG_A5XX_UCHE_CACHE_INVALIDATE_MIN_LO, 5);
+	OUT_RING(ring, 0);
+	OUT_RING(ring, 0);
+	OUT_RING(ring, 0);
+	OUT_RING(ring, 0);
+	OUT_RING(ring, 0x12);
+	OUT_PKT7(ring, CP_WAIT_FOR_IDLE, 0);
+	OUT_PKT4(ring, REG_A5XX_SP_SP_CNTL, 1);
+	OUT_RING(ring, 0);
+	OUT_PKT4(ring, REG_A5XX_HLSQ_CONTROL_0_REG, 1);
+	OUT_RING(ring, A5XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(TWO_QUADS) | A5XX_HLSQ_CONTROL_0_REG_CSTHREADSIZE(TWO_QUADS) | 0x880);
+	OUT_PKT4(ring, REG_A5XX_SP_CS_CTRL_REG0, 1);
+	OUT_RING(ring, A5XX_SP_CS_CTRL_REG0_THREADSIZE(TWO_QUADS) | A5XX_SP_CS_CTRL_REG0_HALFREGFOOTPRINT(v->info.max_half_reg + 1) |
+	    A5XX_SP_CS_CTRL_REG0_FULLREGFOOTPRINT(v->info.max_reg + 1) | A5XX_SP_CS_CTRL_REG0_BRANCHSTACK(ir3_shader_branchstack_hw(v)) |
+	    COND(instrlen != 0, A5XX_SP_CS_CTRL_REG0_BUFFER) | 0x2);
+	OUT_PKT4(ring, REG_A5XX_HLSQ_CS_CONFIG, 1);
+	OUT_RING(ring, A5XX_HLSQ_CS_CONFIG_ENABLED);
+	OUT_PKT4(ring, REG_A5XX_HLSQ_CS_CNTL, 1);
+	OUT_RING(ring, A5XX_HLSQ_CS_CNTL_INSTRLEN(instrlen) | COND(s->ssbos || s->imgs, A5XX_HLSQ_CS_CNTL_SSBO_ENABLE));
+	OUT_PKT4(ring, REG_A5XX_SP_CS_CONFIG, 1);
+	OUT_RING(ring, A5XX_SP_CS_CONFIG_ENABLED);
+	OUT_PKT4(ring, REG_A5XX_HLSQ_CS_CONSTLEN, 2);
+	OUT_RING(ring, align(v->constlen, 4));          /* in vec4, not in fours as Mesa has it (boot 242) */
+	OUT_RING(ring, instrlen);
+	OUT_PKT4(ring, REG_A5XX_SP_CS_OBJ_START_LO, 6);
+	out_addr(ring, code, 0);
+	OUT_RING(ring, 0);
+	OUT_RING(ring, 0);
+	OUT_RING(ring, 0);
+	OUT_RING(ring, 0);
+	OUT_PKT4(ring, REG_A5XX_HLSQ_UPDATE_CNTL, 1);
+	OUT_RING(ring, 0x1f00000);
+	OUT_PKT4(ring, REG_A5XX_HLSQ_CS_CNTL_0, 2);
+	OUT_RING(ring, A5XX_HLSQ_CS_CNTL_0_WGIDCONSTID(wgid) | A5XX_HLSQ_CS_CNTL_0_UNK0(regid(63, 0)) | A5XX_HLSQ_CS_CNTL_0_UNK1(regid(63, 0)) |
+	    A5XX_HLSQ_CS_CNTL_0_LOCALIDREGID(lid));
+	OUT_RING(ring, 0);                              /* threads in linear order (boot 242) */
+	if (instrlen) {
+		const struct stage st = { .v = v, .i = &v->info, .code = code };
+		emit_shader(ring, &st);
+	}
+
+	struct swc_buf bufs[SWC_BUFS + 2];
+	memset(bufs, 0, sizeof(bufs));
+	memcpy(bufs, b->buf, sizeof(b->buf));
+	if (s->rt >= 0) {
+		bufs[s->rt] = (struct swc_buf) { runtime, 4 * RT_WORDS };
+	}
+	if (stage_consts(ring, v, code, bufs, SWC_BUFS + 2, NULL, err, errlen)) {
+		return 0;
+	}
+	const struct ir3_const_state *cs = ir3_const_state(v);
+	if (v->need_driver_params && ir3_const_can_upload(&cs->allocs, IR3_CONST_ALLOC_DRIVER_PARAMS, v->constlen)) {
+		uint32_t offset = cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
+		const struct ir3_driver_params_cs dp = {
+			.num_work_groups_x = g[0], .num_work_groups_y = g[1], .num_work_groups_z = g[2], .work_dim = 3, .subgroup_size = 32,
+			.local_group_size_x = l[0], .local_group_size_y = l[1], .local_group_size_z = l[2], .subgroup_id_shift = 5,
+		};
+		uint32_t p[sizeof(dp) / 4];
+		memcpy(p, &dp, sizeof(p));
+		const_user(ring, v, offset * 4, MIN2(MIN2((uint32_t)ARRAY_SIZE(p), align(cs->num_driver_params, 4)), (v->constlen - offset) * 4) & ~3u, p);
+	}
+	if (cs->image_dims.count && ir3_const_can_upload(&cs->allocs, IR3_CONST_ALLOC_IMAGE_DIMS, v->constlen)) {
+		/* the shader works out a pixel's byte offset itself: bytes a pixel, a row, a slice (Mesa ir3_emit_image_dims) */
+		uint32_t offset = cs->allocs.consts[IR3_CONST_ALLOC_IMAGE_DIMS].offset_vec4, p[4 * SWC_TEXS] = { 0 };
+		for (unsigned i = 0; i < SWC_TEXS; i++) {
+			if (cs->image_dims.mask >> i & 1) {
+				const struct swc_texture *t = &b->tex[i];
+				uint32_t *q = &p[cs->image_dims.off[i]];
+				q[0] = swc_texture_format(t->format);
+				q[1] = t->pitch;
+				q[2] = t->layer ? t->layer : t->pitch * t->height;
+			}
+		}
+		const_user(ring, v, offset * 4, MIN2(align(cs->image_dims.count, 4), (v->constlen - offset) * 4), p);
+	}
+
+	if (s->samps) {
+		OUT_PKT4(ring, REG_A5XX_TPL1_TP_BORDER_COLOR_BASE_ADDR_LO, 2);
+		out_addr(ring, zeros, 0);
+	}
+	if (stage_textures(ring, s, b, zeros, err, errlen)) {
+		return 0;
+	}
+	unsigned n = s->ssbos;
+	for (int k = 0; k < 2 && n; k++) {
+		OUT_PKT7(ring, CP_LOAD_STATE4, 3 + 2 * n);
+		OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(0) | CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) | CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SSBO) |
+		    CP_LOAD_STATE4_0_NUM_UNIT(n));
+		OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(k ? ST4_UBO : ST4_CONSTANTS));
+		OUT_RING(ring, 0);
+		for (unsigned i = 0; i < n; i++) {
+			if (k) {
+				out_addr(ring, bufs[i].gpu, 0);
+			} else {
+				OUT_RING(ring, A5XX_SSBO_1_0_WIDTH(bufs[i].size & 0xffff));
+				OUT_RING(ring, A5XX_SSBO_1_1_HEIGHT(bufs[i].size >> 16));
+			}
+		}
+	}
+	for (unsigned i = 0; i < SWC_TEXS; i++) {
+		if (!(s->imgs >> i & 1)) {
+			continue;
+		}
+		const struct swc_texture *t = &b->tex[i];
+		const struct texfmt *f = texfmt_of(t->format);
+		if (!t->gpu || !f || f->srgb || t->format >= 250) {
+			snprintf(err, errlen, "writes texture %u: %s", i, t->gpu ? "its format is not served" : "none bound");
+			return 0;
+		}
+		int vol = s->idim[i] == GLSL_SAMPLER_DIM_3D || (s->iarrays >> i & 1);
+		if (v->image_mapping.image_to_tex[i] != IBO_INVALID) {
+			OUT_PKT7(ring, CP_LOAD_STATE4, 3 + 12);
+			OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(v->image_mapping.image_to_tex[i] + v->image_mapping.tex_base) |
+			    CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) | CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_TEX) | CP_LOAD_STATE4_0_NUM_UNIT(1));
+			OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+			OUT_RING(ring, 0);
+			if (tex_desc(ring, t, s->idim[i], s->iarrays >> i & 1)) {
+				snprintf(err, errlen, "reads and writes texture %u: its layout is not served", i);
+				return 0;
+			}
+		}
+		OUT_PKT7(ring, CP_LOAD_STATE4, 3 + 2);
+		OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(n + i) | CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) | CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SSBO) |
+		    CP_LOAD_STATE4_0_NUM_UNIT(1));
+		OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+		OUT_RING(ring, 0);
+		OUT_RING(ring, A5XX_SSBO_1_0_FMT(f->tfmt) | A5XX_SSBO_1_0_WIDTH(t->width));
+		OUT_RING(ring, A5XX_SSBO_1_1_HEIGHT(t->height) | A5XX_SSBO_1_1_DEPTH(vol ? t->depth : 1));
+		OUT_PKT7(ring, CP_LOAD_STATE4, 3 + 2);
+		OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(n + i) | CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) | CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SSBO) |
+		    CP_LOAD_STATE4_0_NUM_UNIT(1));
+		OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(ST4_UBO));
+		OUT_RING(ring, 0);
+		out_addr(ring, t->gpu, 0);
+	}
+
+	OUT_PKT4(ring, REG_A5XX_HLSQ_CS_NDRANGE_0, 7);
+	OUT_RING(ring, A5XX_HLSQ_CS_NDRANGE_0_KERNELDIM(3) | A5XX_HLSQ_CS_NDRANGE_0_LOCALSIZEX(l[0] - 1) |
+	    A5XX_HLSQ_CS_NDRANGE_0_LOCALSIZEY(l[1] - 1) | A5XX_HLSQ_CS_NDRANGE_0_LOCALSIZEZ(l[2] - 1));
+	for (int i = 0; i < 3; i++) {
+		OUT_RING(ring, l[i] * g[i]);
+		OUT_RING(ring, 0);
+	}
+	OUT_PKT4(ring, REG_A5XX_HLSQ_CS_KERNEL_GROUP_X, 3);
+	OUT_RING(ring, 1);
+	OUT_RING(ring, 1);
+	OUT_RING(ring, 1);
+	OUT_PKT7(ring, CP_EXEC_CS, 4);
+	OUT_RING(ring, 0);
+	OUT_RING(ring, g[0]);
+	OUT_RING(ring, g[1]);
+	OUT_RING(ring, g[2]);
+	OUT_PKT7(ring, CP_WAIT_FOR_IDLE, 0);
+	if (r.over) {
+		snprintf(err, errlen, "dispatch needs %u dwords, room for %u", r.n, cap);
 		return 0;
 	}
 	return r.n;

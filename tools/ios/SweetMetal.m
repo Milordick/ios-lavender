@@ -752,6 +752,30 @@ struct sweet_vattr { uint32_t format, offset, buffer; };
 - (uint64_t)threadExecutionWidth { return 64; }
 - (uint64_t)staticThreadgroupMemoryLength { return 0; }
 @end
+/* a compiled kernel */
+@interface SweetMetalKernelC : SweetMetalPipeline {
+@public
+	struct swc_shader *s;
+	struct sg_buffer code;
+	uint32_t clean;         /* SG_UNCHANGED once a dispatch has used the code */
+	int pixels;             /* writes textures, no buffer */
+	char fname[64];
+}
+@end
+@implementation SweetMetalKernelC
+- (void)dealloc
+{
+	if (s) {
+		swc_shader_free(s);
+	}
+	sg_buffer_free(&dev, &code);
+	[super dealloc];
+}
+- (id)label { return (id)0; }
+- (uint64_t)maxTotalThreadsPerThreadgroup { return SWC_GROUP_THREADS; }
+- (uint64_t)threadExecutionWidth { return 32; }
+- (uint64_t)staticThreadgroupMemoryLength { return swc_shader_threadgroup(s); }
+@end
 
 @interface SweetMetalCommandQueue : SweetObject
 @end
@@ -1202,8 +1226,12 @@ finish(void *p)
 @public
 	SweetMetalCommandBuffer *owner;
 	SweetMetalPipeline *pipe;
-	uint32_t consts[16 * 4];        /* c0..c15: [[buffer(0..15)]] */
+	uint32_t consts[16 * 4];        /* for pipelines of ready words: c0..c15 are [[buffer(0..15)]] */
 	uint32_t nvec4;
+	const struct sg_buffer *bufs[SWC_BUFS];
+	uint64_t offs[SWC_BUFS];
+	id texs[SWC_TEXS], samps[SWC_SAMPS];
+	uint32_t tglen[8];              /* [[threadgroup(n)]] */
 }
 @end
 
@@ -1429,6 +1457,27 @@ make(Class c)
 }
 @end
 
+static uint32_t how_of(SweetMetalTexture *t);
+static void wrote(SweetMetalTexture *t);
+
+/* bytes into the command buffer's upload buffer; their offset there, or -1 */
+static int64_t
+upload_bytes(SweetMetalCommandBuffer *o, const void *p, uint64_t n)
+{
+	if (o->used + n > o->upload.size) {
+		o->ok = 0;
+		return -1;
+	}
+	const unsigned char *s = p;
+	volatile unsigned char *d = (volatile unsigned char *)o->upload.cpu + o->used;
+	for (uint64_t j = 0; j < n; j++) {
+		d[j] = s[j];
+	}
+	int64_t at = (int64_t)o->used;
+	o->used = (o->used + n + 63) & ~63ull;
+	return at;
+}
+
 @implementation SweetMetalComputeEncoder
 - (void)dealloc
 {
@@ -1442,26 +1491,51 @@ make(Class c)
 }
 - (void)setBuffer:(id)buf offset:(uint64_t)off atIndex:(uint64_t)i
 {
-	if (i >= 16) {
+	if (i >= SWC_BUFS) {
 		owner->ok = lenient;
 		return;
 	}
 	SweetMetalBuffer *b = buf;
-	uint64_t a = b ? b->b.gpu + off : 0;
-	consts[i * 4] = (uint32_t)a;
-	consts[i * 4 + 1] = (uint32_t)(a >> 32);
-	consts[i * 4 + 2] = consts[i * 4 + 3] = 0;
-	nvec4 = i + 1 > nvec4 ? (uint32_t)i + 1 : nvec4;
+	bufs[i] = b ? &b->b : 0;
+	offs[i] = off;
 	if (b) {
 		keep(owner, b);
-		sg_use(&owner->cb, &b->b, SG_READ | SG_WRITE);
+	}
+	if (i < 16) {           /* for the pipelines of ready words: the address in c<i> */
+		uint64_t a = b ? b->b.gpu + off : 0;
+		consts[i * 4] = (uint32_t)a;
+		consts[i * 4 + 1] = (uint32_t)(a >> 32);
+		consts[i * 4 + 2] = consts[i * 4 + 3] = 0;
+		nvec4 = i + 1 > nvec4 ? (uint32_t)i + 1 : nvec4;
+	}
+}
+- (void)setBufferOffset:(uint64_t)off atIndex:(uint64_t)i
+{
+	if (i < SWC_BUFS) {
+		offs[i] = off;
+		if (i < 16 && bufs[i]) {
+			consts[i * 4] = (uint32_t)(bufs[i]->gpu + off);
+			consts[i * 4 + 1] = (uint32_t)((bufs[i]->gpu + off) >> 32);
+		}
+	}
+}
+- (void)setBuffers:(const id *)b offsets:(const uint64_t *)o withRange:(NSRange)r
+{
+	for (uint64_t i = 0; i < r.length; i++) {
+		[self setBuffer:b[i] offset:o[i] atIndex:r.location + i];
 	}
 }
 - (void)setBytes:(const void *)p length:(uint64_t)n atIndex:(uint64_t)i
 {
-	if (i >= 16 || n > 16) {
+	int64_t at = i < SWC_BUFS ? upload_bytes(owner, p, n) : -1;
+	if (at < 0) {
 		owner->ok = lenient;
-		say("SweetMetal: setBytes: more than 16 bytes or index 16 and up: refused");
+		say("SweetMetal: setBytes: refused");
+		return;
+	}
+	bufs[i] = &owner->upload;
+	offs[i] = (uint64_t)at;
+	if (i >= 16 || n > 16) {
 		return;
 	}
 	const unsigned char *s = p;
@@ -1471,6 +1545,113 @@ make(Class c)
 	}
 	nvec4 = i + 1 > nvec4 ? (uint32_t)i + 1 : nvec4;
 }
+- (void)setTexture:(id)t atIndex:(uint64_t)i
+{
+	if (i < SWC_TEXS) {
+		keep(owner, t);
+		texs[i] = t;
+	}
+}
+- (void)setTextures:(const id *)t withRange:(NSRange)r
+{
+	for (uint64_t i = 0; i < r.length; i++) {
+		[self setTexture:t[i] atIndex:r.location + i];
+	}
+}
+- (void)setSamplerState:(id)s atIndex:(uint64_t)i
+{
+	if (i < SWC_SAMPS) {
+		keep(owner, s);
+		samps[i] = s;
+	}
+}
+- (void)setSamplerState:(id)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(uint64_t)i
+{
+	(void)a; (void)b;
+	[self setSamplerState:s atIndex:i];
+}
+- (void)setSamplerStates:(const id *)s withRange:(NSRange)r
+{
+	for (uint64_t i = 0; i < r.length; i++) {
+		[self setSamplerState:s[i] atIndex:r.location + i];
+	}
+}
+- (void)setThreadgroupMemoryLength:(uint64_t)n atIndex:(uint64_t)i
+{
+	if (i < 8) {
+		tglen[i] = (uint32_t)n;
+	}
+}
+- (void)useResource:(id)r usage:(uint64_t)u { (void)r; (void)u; }      /* no argument buffers: everything used is bound */
+- (void)useResources:(const id *)r count:(uint64_t)n usage:(uint64_t)u { (void)r; (void)n; (void)u; }
+- (void)useHeap:(id)h { (void)h; }
+- (void)updateFence:(id)f { (void)f; }          /* everything runs in the order it was asked for */
+- (void)waitForFence:(id)f { (void)f; }
+- (void)memoryBarrierWithScope:(uint64_t)s { (void)s; } /* every dispatch waits for the one before */
+- (void)memoryBarrierWithResources:(const id *)r count:(uint64_t)n { (void)r; (void)n; }
+- (void)insertDebugSignpost:(id)s { (void)s; }
+- (void)pushDebugGroup:(id)s { (void)s; }
+- (void)popDebugGroup { }
+/* a dispatch of a compiled kernel */
+- (void)compiled:(const struct swc_dispatch *)d
+{
+	static uint32_t state[4096];
+	static struct swc_bindings b;
+	static os_unfair_lock lock;
+	SweetMetalKernelC *p = (SweetMetalKernelC *)pipe;
+	struct sg_cmdbuf *cb = &owner->cb;
+	uint32_t rt[SWC_RT_WORDS], want, wants, imgs = swc_shader_images(p->s);
+	uint64_t rtgpu = 0;
+	char err[160], t[220];
+	swc_shader_slots(p->s, &want, &wants);
+	os_unfair_lock_lock(&lock);
+	memset(&b, 0, sizeof(b));
+	for (int i = 0; i < SWC_BUFS; i++) {
+		if (bufs[i] && bufs[i]->size > offs[i]) {
+			b.buf[i] = (struct swc_buf){ bufs[i]->gpu + offs[i], (uint32_t)(bufs[i]->size - offs[i]) };
+			sg_use(cb, bufs[i], SG_READ | (bufs[i] == &owner->upload ? 0 : SG_WRITE));
+		}
+	}
+	for (int i = 0; i < SWC_TEXS; i++) {
+		SweetMetalTexture *x = (SweetMetalTexture *)texs[i];
+		if (!((want | imgs) >> i & 1) || !x || object_getClass((id)x) != (Class)[SweetMetalTexture class]) {
+			continue;
+		}
+		b.tex[i] = (struct swc_texture){ x->b.gpu + x->base, x->width, x->height, x->pitch, x->format, x->depth, x->layer, x->levels };
+		if (imgs >> i & 1) {
+			b.tex[i].levels = 1;
+		}
+		sg_use(cb, &x->b, SG_READ | (imgs >> i & 1 ? SG_WRITE : 0) | how_of(x));
+		if (imgs >> i & 1) {
+			wrote(x);
+		}
+	}
+	for (int i = 0; i < SWC_SAMPS; i++) {
+		if ((wants >> i & 1) && samps[i] && object_getClass(samps[i]) == (Class)[SweetMetalSampler class]) {
+			b.samp[i] = ((SweetMetalSampler *)samps[i])->s;
+		}
+	}
+	sg_use(cb, &border, SG_READ);
+	sg_use(cb, &p->code, SG_READ | p->clean);
+	if (swc_runtime(p->s, d, &b, rt)) {
+		int64_t at = upload_bytes(owner, rt, sizeof(rt));
+		if (at < 0) {
+			os_unfair_lock_unlock(&lock);
+			return;
+		}
+		rtgpu = owner->upload.gpu + (uint64_t)at;
+	}
+	uint32_t n = swc_emit_compute(p->s, p->code.gpu, d, &b, rtgpu, border.gpu, state, 4096, err, sizeof(err));
+	if (n) {
+		sg_dispatch_words(cb, state, n);
+		p->clean = SG_UNCHANGED;
+	} else {
+		snprintf(t, sizeof(t), "SweetMetal: dispatch refused: %s", err);
+		say(t);
+		owner->ok = lenient;
+	}
+	os_unfair_lock_unlock(&lock);
+}
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)l
 {
 	if (pipe == 0) {
@@ -1478,9 +1659,44 @@ make(Class c)
 		say("SweetMetal: dispatch without a pipeline: refused");
 		return;
 	}
+	if (g.width * g.height * g.depth == 0) {
+		return;
+	}
+	if (object_getClass((id)pipe) == (Class)[SweetMetalKernelC class]) {
+		struct swc_dispatch d = { { (uint32_t)g.width, (uint32_t)g.height, (uint32_t)g.depth },
+			{ (uint32_t)l.width, (uint32_t)l.height, (uint32_t)l.depth }, { 0 } };
+		memcpy(d.tg_length, tglen, sizeof(tglen));
+		[self compiled:&d];
+		return;
+	}
 	const uint32_t gg[3] = { (uint32_t)g.width, (uint32_t)g.height, (uint32_t)g.depth };
 	const uint32_t ll[3] = { (uint32_t)l.width, (uint32_t)l.height, (uint32_t)l.depth };
+	for (int i = 0; i < 16; i++) {
+		if (bufs[i]) {
+			sg_use(&owner->cb, bufs[i], SG_READ | SG_WRITE);
+		}
+	}
 	sg_dispatch(&owner->cb, &pipe->k, consts, nvec4, gg, ll);
+}
+/*
+ * Groups that stop at the grid's edge are Apple4's, and this device says it
+ * is not one. Asked for all the same: whole groups where they fit; else, for
+ * a kernel that writes textures alone, whole groups over the edge too (a
+ * pixel outside is dropped).
+ */
+- (void)dispatchThreads:(MTLSize)n threadsPerThreadgroup:(MTLSize)l
+{
+	if (l.width * l.height * l.depth == 0) {
+		return;
+	}
+	int over = n.width % l.width || n.height % l.height || n.depth % l.depth;
+	if (over && (!pipe || object_getClass((id)pipe) != (Class)[SweetMetalKernelC class] || !((SweetMetalKernelC *)pipe)->pixels)) {
+		say("SweetMetal: dispatchThreads: with part groups: refused");
+		owner->ok = lenient;
+		return;
+	}
+	const MTLSize g = { (n.width + l.width - 1) / l.width, (n.height + l.height - 1) / l.height, (n.depth + l.depth - 1) / l.depth };
+	[self dispatchThreadgroups:g threadsPerThreadgroup:l];
 }
 - (void)endEncoding
 {
@@ -2135,23 +2351,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 		foff[i] = off;
 	}
 }
-/* bytes into the command buffer's upload buffer; their offset there, or -1 */
-- (int64_t)upload:(const void *)p length:(uint64_t)n
-{
-	SweetMetalCommandBuffer *o = owner;
-	if (o->used + n > o->upload.size) {
-		o->ok = 0;
-		return -1;
-	}
-	const unsigned char *s = p;
-	volatile unsigned char *d = (volatile unsigned char *)o->upload.cpu + o->used;
-	for (uint64_t j = 0; j < n; j++) {
-		d[j] = s[j];
-	}
-	int64_t at = (int64_t)o->used;
-	o->used = (o->used + n + 63) & ~63ull;
-	return at;
-}
+- (int64_t)upload:(const void *)p length:(uint64_t)n { return upload_bytes(owner, p, n); }
 - (void)setVertexBytes:(const void *)p length:(uint64_t)n atIndex:(uint64_t)i
 {
 	int64_t at = i < 31 ? [self upload:p length:n] : -1;
@@ -2522,7 +2722,8 @@ coreimage_without_gl(void)
 
 - (uint64_t)registryID { return accel; }
 - (uint64_t)maxBufferLength { return 128ull << 20; }    /* HG_MAX_BO_SIZE */
-- (MTLSize)maxThreadsPerThreadgroup { MTLSize s = { 1024, 1024, 1024 }; return s; }
+- (MTLSize)maxThreadsPerThreadgroup { MTLSize s = { 512, 512, 512 }; return s; }
+- (uint64_t)maxThreadgroupMemoryLength { return SWC_GROUP_BYTES; }
 - (BOOL)hasUnifiedMemory { return 1; }
 /* what CoreAnimation's Metal context asks when it is made (QuartzCore 20H392, 0x188487e28) */
 - (uint64_t)maxFragmentTextures { return SWC_TEXS; }
@@ -2921,11 +3122,63 @@ compiled_pipeline(id d, id *cerr)
 }
 - (id)newComputePipelineStateWithFunction:(id)f error:(id *)err
 {
-	(void)f;
+	id cerr = 0;
 	if (err) {
-		*err = metal_error("SweetMetal: compiled compute pipelines are not served yet");
+		*err = (id)0;
 	}
-	return (id)0;
+	SweetMetalFunction *fn = (SweetMetalFunction *)f;
+	if (!f || object_getClass(f) != (Class)[SweetMetalFunction class] || (fn->type != 3 && fn->type != 0)) {
+		cerr = metal_error("SweetMetal: a compute pipeline needs a kernel function");
+		if (err) {
+			*err = cerr;
+		}
+		return (id)0;
+	}
+	struct swc_shader *s = compile_function(fn, &cerr);
+	if (s && swc_shader_stage(s) != 2) {    /* a bare module does not say before */
+		swc_shader_free(s);
+		s = 0;
+		cerr = metal_error("SweetMetal: a compute pipeline needs a kernel function");
+	}
+	if (!s) {
+		if (err) {
+			*err = cerr;
+		}
+		return (id)0;
+	}
+	SweetMetalKernelC *p = make([SweetMetalKernelC class]);
+	uint32_t n;
+	const uint32_t *c = swc_shader_code(s, &n);
+	p->s = s;
+	if (sg_buffer_new(&dev, &p->code, (n * 4 + 4095) & ~4095u)) {
+		if (err) {
+			*err = metal_error("SweetMetal: no memory for shader code");
+		}
+		[p release];
+		return (id)0;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		p->code.cpu[i] = c[i];
+	}
+	p->pixels = swc_shader_images(s) && !swc_shader_buffers(s);
+	snprintf(p->fname, sizeof(p->fname), "%s", fn->fname);
+	char l[200], t[240];
+	swc_shader_info(s, l, sizeof(l));
+	snprintf(t, sizeof(t), "SweetMetal: compiled %s: %s", fn->fname, l);
+	say(t);
+	return p;
+}
+- (id)newComputePipelineStateWithFunction:(id)f options:(uint64_t)o reflection:(id *)r error:(id *)err
+{
+	(void)o;
+	if (r) {
+		*r = (id)0;             /* not made */
+	}
+	return [self newComputePipelineStateWithFunction:f error:err];
+}
+- (id)newComputePipelineStateWithDescriptor:(id)d options:(uint64_t)o reflection:(id *)r error:(id *)err
+{
+	return [self newComputePipelineStateWithFunction:d ? MSG(id)(d, sel_registerName("computeFunction")) : (id)0 options:o reflection:r error:err];
 }
 - (id)newDefaultLibraryWithBundle:(id)bundle error:(id *)err
 {

@@ -1370,6 +1370,131 @@ metal_textures(struct sg_device *d, id dev)
 }
 
 /*
+ * Compiled kernels: cs_buf.ll (buffers, threadgroup memory, a barrier, an
+ * atomic) at several group sizes, and VectorKit's own clearTexture and
+ * downscaleTexture, with red and blue in both orders.
+ */
+static void
+metal_kernels(struct sg_device *d, id dev)
+{
+	typedef struct { uint64_t w, h, z; } size3;
+	id (*get)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+	void (*go)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+	id (*pipe)(id, SEL, id, id *) = (id (*)(id, SEL, id, id *))objc_msgSend;
+	id (*buf)(id, SEL, uint64_t, uint64_t) = (id (*)(id, SEL, uint64_t, uint64_t))objc_msgSend;
+	void *(*mem)(id, SEL) = (void *(*)(id, SEL))objc_msgSend;
+	void (*setp)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
+	void (*setb)(id, SEL, id, uint64_t, uint64_t) = (void (*)(id, SEL, id, uint64_t, uint64_t))objc_msgSend;
+	void (*sety)(id, SEL, const void *, uint64_t, uint64_t) = (void (*)(id, SEL, const void *, uint64_t, uint64_t))objc_msgSend;
+	void (*sett)(id, SEL, id, uint64_t) = (void (*)(id, SEL, id, uint64_t))objc_msgSend;
+	void (*setn)(id, SEL, uint64_t, uint64_t) = (void (*)(id, SEL, uint64_t, uint64_t))objc_msgSend;
+	void (*run)(id, SEL, size3, size3) = (void (*)(id, SEL, size3, size3))objc_msgSend;
+	uint64_t (*num)(id, SEL) = (uint64_t (*)(id, SEL))objc_msgSend;
+	char t[200];
+	id e = 0, q = get(dev, SEL_("newCommandQueue"));
+	id p = pipe(dev, SEL_("newComputePipelineStateWithFunction:error:"), function(library(dev, "/private/var/sweet-cs_buf.bc"), "cs_buf"), &e);
+	id in = buf(dev, SEL_("newBufferWithLength:options:"), 65536 * 4, 0), out = buf(dev, SEL_("newBufferWithLength:options:"), 65536 * 4 + 256, 0);
+	id sum = buf(dev, SEL_("newBufferWithLength:options:"), 4096, 0);
+	static const struct { uint32_t local, groups; } sz[] = { { 1, 7 }, { 16, 4 }, { 32, 9 }, { 64, 100 }, { 256, 33 }, { 512, 128 } };
+	for (unsigned c = 0; p && in && out && sum && c < sizeof(sz) / sizeof(sz[0]); c++) {
+		uint32_t *i_ = mem(in, SEL_("contents")), *o_ = (uint32_t *)mem(out, SEL_("contents")) + 64, *s_ = mem(sum, SEL_("contents"));
+		const uint32_t k[2] = { 7 + c, 1000 }, L = sz[c].local, N = L * sz[c].groups;
+		uint32_t want = 0, bad = 0, first = 0;
+		for (uint32_t i = 0; i < 65536; i++) {
+			i_[i] = i * 2654435761u >> 8;
+			o_[i] = 0xdeadbeef;
+		}
+		s_[0] = 5;
+		id cb = get(q, SEL_("commandBuffer")), en = get(cb, SEL_("computeCommandEncoder"));
+		setp(en, SEL_("setComputePipelineState:"), p);
+		setb(en, SEL_("setBuffer:offset:atIndex:"), out, 256, 0);
+		setb(en, SEL_("setBuffer:offset:atIndex:"), in, 0, 1);
+		sety(en, SEL_("setBytes:length:atIndex:"), k, 8, 2);
+		setb(en, SEL_("setBuffer:offset:atIndex:"), sum, 0, 5);
+		setn(en, SEL_("setThreadgroupMemoryLength:atIndex:"), L * 4, 0);
+		run(en, SEL_("dispatchThreadgroups:threadsPerThreadgroup:"), (size3){ sz[c].groups, 1, 1 }, (size3){ L, 1, 1 });
+		go(en, SEL_("endEncoding"));
+		go(cb, SEL_("commit"));
+		go(cb, SEL_("waitUntilCompleted"));
+		for (uint32_t i = 0; i < 65536; i++) {
+			uint32_t v = i < N ? i_[i - i % L + L - 1 - i % L] * k[0] : 0, w = i < N ? v + 1000 : 0xdeadbeef;
+			want += v;
+			if (o_[i] != w && bad++ == 0) {
+				first = i;
+			}
+		}
+		uint64_t st = num(cb, SEL_("status"));
+		snprintf(t, sizeof(t), "mtldev: kernel, %u groups of %u: st %llu, %u wrong (first %u: %#x), sum %s: %s", sz[c].groups, L,
+		    (unsigned long long)st, bad, first, o_[first], s_[0] == want + 5 ? "right" : "wrong", st == 4 && !bad && s_[0] == want + 5 ? "PASS" : "FAIL");
+		sg_log(d, t);
+	}
+	if (!p) {
+		sg_log(d, "mtldev: kernel: no pipeline: FAIL");
+	}
+	id vk = library(dev, "/System/Library/PrivateFrameworks/VectorKit.framework/default.metallib");
+	id pc = pipe(dev, SEL_("newComputePipelineStateWithFunction:error:"), function(vk, "clearTexture"), &e);
+	id pd = pipe(dev, SEL_("newComputePipelineStateWithFunction:error:"), function(vk, "downscaleTexture"), &e);
+	id (*desc)(id, SEL, uint64_t, uint64_t, uint64_t, _Bool) = (id (*)(id, SEL, uint64_t, uint64_t, uint64_t, _Bool))objc_msgSend;
+	id (*tex)(id, SEL, id) = (id (*)(id, SEL, id))objc_msgSend;
+	typedef struct { uint64_t x, y, z, w, h, d; } region;
+	void (*put_)(id, SEL, region, uint64_t, const void *, uint64_t) = (void (*)(id, SEL, region, uint64_t, const void *, uint64_t))objc_msgSend;
+	void (*get_)(id, SEL, void *, uint64_t, region, uint64_t) = (void (*)(id, SEL, void *, uint64_t, region, uint64_t))objc_msgSend;
+	static uint32_t src[128 * 64], dst[64 * 32], clr[128 * 64];
+	for (int c = 0; pc && pd && c < 4; c++) {       /* in and out: RGBA (70), BGRA (80) */
+		uint64_t fi = c & 1 ? 80 : 70, fo = c & 2 ? 80 : 70;
+		id dc = objc_getClass("MTLTextureDescriptor");
+		SEL ds = SEL_("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
+		id di = desc(dc, ds, fi, 128, 64, 0), dt = desc(dc, ds, fo, 64, 32, 0);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(di, SEL_("setUsage:"), 3);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(dt, SEL_("setUsage:"), 3);
+		id a = tex(dev, SEL_("newTextureWithDescriptor:"), di), b = tex(dev, SEL_("newTextureWithDescriptor:"), dt);
+		id a2 = tex(dev, SEL_("newTextureWithDescriptor:"), di);
+		for (uint32_t i = 0; i < 128 * 64; i++) {
+			src[i] = 0xff000000u | (i % 128) << 1 | (i / 128) << 10 | (i % 251) << 16;
+		}
+		put_(a, SEL_("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), (region){ 0, 0, 0, 128, 64, 1 }, 0, src, 512);
+		put_(a2, SEL_("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), (region){ 0, 0, 0, 128, 64, 1 }, 0, src, 512);
+		id cb = get(q, SEL_("commandBuffer")), en = get(cb, SEL_("computeCommandEncoder"));
+		setp(en, SEL_("setComputePipelineState:"), pd);
+		sett(en, SEL_("setTexture:atIndex:"), a, 0);
+		sett(en, SEL_("setTexture:atIndex:"), b, 1);
+		/* one thread a target pixel's four: only the last writer of (x >> 1, y >> 1) stays, so run the odd rows' order out: 1 x 1 groups */
+		run(en, SEL_("dispatchThreadgroups:threadsPerThreadgroup:"), (size3){ 8, 8, 1 }, (size3){ 16, 8, 1 });
+		setp(en, SEL_("setComputePipelineState:"), pc);
+		sett(en, SEL_("setTexture:atIndex:"), a2, 0);
+		run(en, SEL_("dispatchThreads:threadsPerThreadgroup:"), (size3){ 40, 24, 1 }, (size3){ 8, 8, 1 });
+		go(en, SEL_("endEncoding"));
+		go(cb, SEL_("commit"));
+		go(cb, SEL_("waitUntilCompleted"));
+		get_(b, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), dst, 256, (region){ 0, 0, 0, 64, 32, 1 }, 0);
+		get_(a2, SEL_("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), clr, 512, (region){ 0, 0, 0, 128, 64, 1 }, 0);
+		uint32_t bad = 0, badc = 0, first = 0;
+		for (uint32_t i = 0; i < 64 * 32; i++) {
+			int ok = 0;             /* any of the four source pixels */
+			for (int j = 0; j < 4; j++) {
+				uint32_t v = src[(i / 64 * 2 + (j >> 1)) * 128 + i % 64 * 2 + (j & 1)];
+				v = fi == fo ? v : (v & 0xff00ff00u) | (v >> 16 & 0xff) | (v & 0xff) << 16;
+				ok |= v == dst[i];
+			}
+			if (!ok && bad++ == 0) {
+				first = i;
+			}
+		}
+		for (uint32_t i = 0; i < 128 * 64; i++) {
+			int in_ = i % 128 < 40 && i / 128 < 24;
+			badc += in_ ? clr[i] == src[i] || clr[i] != clr[0] : clr[i] != src[i];
+		}
+		uint64_t st = num(cb, SEL_("status"));
+		snprintf(t, sizeof(t), "mtldev: kernel, textures %llu to %llu: st %llu, %u wrong (first %u: %08x of %08x), clear to %08x %u wrong: %s", (unsigned long long)fi,
+		    (unsigned long long)fo, (unsigned long long)st, bad, first, dst[first], src[first / 64 * 256 + first % 64 * 2], clr[0], badc, st == 4 && !bad && !badc ? "PASS" : "FAIL");
+		sg_log(d, t);
+	}
+	if (!pc || !pd) {
+		sg_log(d, "mtldev: kernel, textures: no pipelines: FAIL");
+	}
+}
+
+/*
  * Step eleven: indexed and instanced draws. vs_inst.ll moves the vertex
  * (buffer 0, attribute 0) by the instance's offset (buffer 1, attribute 1)
  * and gives as colour vertex id / 4, instance id, base vertex & 15 and base
@@ -2804,6 +2929,10 @@ main(int argc, char **argv)
 			dump_class(&d, objc_getClass("MTLFunctionConstant"));
 			dump_class(&d, objc_getClass("MTLFunctionConstantInternal"));
 		}
+		if (gotext[0] == 'k') {
+			metal_kernels(&d, dev);
+			goto done;
+		}
 		if (gotext[0] == 'c' && gotext[1] == 'a') {
 			ca_test(&d, dev);
 			goto done;
@@ -2822,6 +2951,7 @@ main(int argc, char **argv)
 			metal_compiled(&d, dev);
 			metal_textures(&d, dev);
 			metal_draws(&d, dev);
+			metal_kernels(&d, dev);
 		}
 	}
 	/* boot 246: nil, and no sign the bundle was loaded: load it by hand and ask the loader why not */

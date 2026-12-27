@@ -136,6 +136,8 @@ int  sg_buffer_read(struct sg_device *d, struct sg_buffer *b);
 /* consts: nvec4 vec4s loaded at c0; grid in workgroups, local size in invocations */
 void sg_dispatch(struct sg_cmdbuf *cb, const struct sg_kernel *k, const uint32_t *consts, uint32_t nvec4,
     const uint32_t groups[3], const uint32_t local[3]);
+/* a dispatch as ready words (swcomp swc_emit_compute); the buffers it uses are the caller's to name (sg_use) */
+void sg_dispatch_words(struct sg_cmdbuf *cb, const uint32_t *w, uint32_t n);
 void sg_barrier(struct sg_cmdbuf *cb);                  /* wait for idle, then a fresh UCHE */
 
 /*

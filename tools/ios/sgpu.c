@@ -425,6 +425,18 @@ sg_dispatch(struct sg_cmdbuf *cb, const struct sg_kernel *k, const uint32_t *con
 	cb->dispatches++;
 }
 
+void
+sg_dispatch_words(struct sg_cmdbuf *cb, const uint32_t *w, uint32_t n)
+{
+	if (!room(cb, n)) {
+		return;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		put(cb, w[i]);
+	}
+	cb->dispatches++;
+}
+
 /* PC_CCU_FLUSH_COLOR_TS: what the colour cache holds, out to memory (the timestamp to the stream's end area) */
 static void
 ccu_flush(struct sg_cmdbuf *cb)
