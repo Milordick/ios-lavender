@@ -1,0 +1,53 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2542,7 +2542,9 @@
+ /* 0346: which path a call holds, or is waiting for */
+ #define vc_spk()        (vc.step != 0 ? vc.spk : vc.want && !vc.failed && snd_route == 0)
+ #define vc_ear()        (vc.step != 0 ? !vc.spk : vc.want && !vc.failed && snd_route != 0)
+-#define VC_AMP          0u                      /* the amplifier's level in calls: the lowest, no protection runs on this sound */
++/* 0348: the amplifier's level in calls ("call amp N"). The plug-in's bass filter and heat guard do not see this sound,
++ * so one step (3 dB) below the other sounds; the lowest one (0346, 12 dB below them) was not heard in a call. */
++static volatile unsigned vc_amp = 3;
+ static void vc_answer(const uint8_t *d, uint32_t token, uint32_t status);
+ 
+ static void
+@@ -2753,7 +2755,7 @@
+ static void
+ amp_apply_level(void)
+ {
+-	unsigned l = vc_spk() ? VC_AMP : amp_level;
++	unsigned l = vc_spk() ? vc_amp : amp_level;
+ 	int e = amp_write(0x36, amp_levels[l][0]);
+ 	e |= amp_write(0x3b, amp_levels[l][1]);
+ 	amp_level_set = l;
+@@ -3480,7 +3482,7 @@
+ 	}
+ 	if (sa.step == SA_PLAY) {
+ 		sa_pump();
+-		if (!sa.ear && (vc_spk() ? VC_AMP : amp_level) != amp_level_set) {
++		if (!sa.ear && (vc_spk() ? vc_amp : amp_level) != amp_level_set) {
+ 			amp_apply_level();
+ 		}
+ 		if ((sa.ear != (snd_route != 0) || (sa.ear && ear_hp != (snd_route == 2))) && (sa.ear || vc.step == 0 || !vc.spk)) {       /* 0330: the other output: build it all again */
+@@ -5128,13 +5130,18 @@
+ 	} else if (strcmp(c, "call echo 0") == 0 || strcmp(c, "call echo 1") == 0) {    /* for the next call */
+ 		vc.cancel = c[10] == '1';
+ 		snprintf(out, n, "ok");
++	} else if (strncmp(c, "call amp ", 9) == 0) {   /* 0348: 0 to 4, also during a call */
++		if (c[9] >= '0' && c[9] < (char)('0' + AMP_LEVELS) && c[10] == 0) {
++			vc_amp = (unsigned)(c[9] - '0');
++		}
++		snprintf(out, n, "level %u of %u in calls; the amplifier has %u", vc_amp, (unsigned)AMP_LEVELS - 1, amp_level_set);
+ 	} else if (strcmp(c, "call off") == 0) {
+ 		vc.want = 0;
+ 		snprintf(out, n, "ok");
+ 	} else if (strcmp(c, "call") == 0) {
+-		snprintf(out, n, "call sound: %s (step %u%s), %s, microphone %s, earpiece %u, speaker %u, recording %u", vc.step == VC_RUN ? "on" : vc.want ? "asked for" : "off",
++		snprintf(out, n, "call sound: %s (step %u%s), %s, microphone %s, earpiece %u, speaker %u, recording %u, amplifier level %u", vc.step == VC_RUN ? "on" : vc.want ? "asked for" : "off",
+ 		    vc.step, vc.failed ? ", failed" : "", snd_route == 0 ? "speaker" : snd_route == 1 ? "earpiece" : "headphones",
+-		    vc.mute ? "off" : "on", ear_step, sa.step, mic.step);
++		    vc.mute ? "off" : "on", ear_step, sa.step, mic.step, amp_level_set);
+ 	} else if (strcmp(c, "jack") == 0) {            /* 0335 */
+ 		snprintf(out, n, "headphone jack: %s", jack_in ? "plugged in" : "empty");
+ 	} else if (strncmp(c, "hpvol ", 6) == 0 && c[6] >= '0' && c[6] <= '6' && c[7] >= '0' && c[7] <= '9' && c[8] == 0) {
