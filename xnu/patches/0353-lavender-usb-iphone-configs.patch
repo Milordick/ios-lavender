@@ -1,0 +1,175 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -459,10 +459,17 @@
+ 	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                /* ep 0x01 bulk OUT, 512 */
+ };
+ 
++/*
++ * 0353: Apple's driver on the PC takes a phone with one configuration for one in restore mode, whose mux is
++ * interface 0. Otherwise it asks which one the phone would like (vendor request 0x45). All of ours are the same.
++ */
++#define UD_IP_CONFIGS   4
++static uint8_t ud_config_now;
++
+ /* 0352: Apple's driver on the PC takes the product, and interface 1 of it; 0 is the camera's place, left empty */
+ static uint8_t ud_ip_dev_desc[18] = {
+ 	18, 1, 0x00, 0x02, 0xef, 0x02, 0x01, 64,
+-	0xac, 0x05, 0xa8, 0x12, 0x00, 0x10, 1, 2, 3, 1,
++	0xac, 0x05, 0xa8, 0x12, 0x00, 0x10, 1, 2, 3, UD_IP_CONFIGS,
+ };
+ static const uint8_t ud_ip_cfg_desc[126] = {
+ 	9, 2, 126, 0, 4, 1, 0, 0x80, 250,               /* config: 4 interfaces, 500 mA */
+@@ -658,6 +665,8 @@
+ 			/* OUT requests (SET_NTB_INPUT_SIZE, filters ...) are accepted, data ignored */
+ 			ok = !ud.data_in || length == 0;
+ 		}
++	} else if (ud.iphone && type == 0xc0 && req == 0x45) {
++		data[0] = UD_IP_CONFIGS; n = 1;
+ 	} else if ((type & 0x60) != 0) {
+ 		ok = false;
+ 	} else if (req == 6) {          /* GET_DESCRIPTOR */
+@@ -674,6 +683,8 @@
+ 		case 2:
+ 			if (ud.iphone) {
+ 				memcpy(data, ud_ip_cfg_desc, sizeof(ud_ip_cfg_desc)); n = sizeof(ud_ip_cfg_desc);
++				ok = (value & 0xff) < UD_IP_CONFIGS;
++				data[5] = (uint8_t)((value & 0xff) + 1);
+ 			} else if (ud_ncm) {
+ 				memcpy(data, ud_ncm_cfg_desc, sizeof(ud_ncm_cfg_desc)); n = sizeof(ud_ncm_cfg_desc);
+ 			} else {
+@@ -688,12 +699,13 @@
+ 		dwc_wr(DCFG, dcfg | ((uint32_t)(value & 0x7f) << 3));
+ 		printf("SWEET USB: address %u\n", value & 0x7f);
+ 	} else if (req == 9) {          /* SET_CONFIGURATION */
+-		if (value == 1) {
++		if (value >= 1 && value <= (ud.iphone ? UD_IP_CONFIGS : 1)) {
++			ud_config_now = (uint8_t)value;
+ 			ud_configure();
+ 		}
+ 		printf("SWEET USB: configured (%u)\n", value);
+ 	} else if (req == 8) {          /* GET_CONFIGURATION */
+-		data[0] = ud.configured ? 1 : 0; n = 1;
++		data[0] = ud.configured ? ud_config_now : 0; n = 1;
+ 	} else if (req == 0) {          /* GET_STATUS */
+ 		data[0] = 0; data[1] = 0; n = 2;
+ 	} else if (req == 11) {         /* SET_INTERFACE */
+@@ -1403,24 +1415,74 @@
+ }
+ 
+ /*
++ * To a PC without an address: as a whole frame, because there is no route for 255.255.255.255 (error 51).
++ * p has 42 bytes of room for the headers, then len bytes.
++ */
++static errno_t
++ud_send_udp_all(uint8_t *p, uint32_t len, uint16_t from, uint16_t to)
++{
++	mbuf_t m = NULL;
++	uint32_t sum = 0;
++	bzero(p, 42);
++	memset(p, 0xff, 6);
++	errno_t e = ifnet_lladdr_copy_bytes(ud.ifp, p + 6, 6);
++	if (e != 0) {
++		return e;
++	}
++	p[12] = 0x08;
++	p[14] = 0x45;
++	p[16] = (uint8_t)((len + 28) >> 8);
++	p[17] = (uint8_t)(len + 28);
++	p[22] = 64;
++	p[23] = 17;
++	be32w(p + 26, 0xc0a80702);
++	be32w(p + 30, 0xffffffff);
++	for (int i = 14; i < 34; i += 2) {
++		sum += (uint32_t)p[i] << 8 | p[i + 1];
++	}
++	sum = (sum & 0xffff) + (sum >> 16);
++	sum = ~((sum & 0xffff) + (sum >> 16));
++	p[24] = (uint8_t)(sum >> 8);
++	p[25] = (uint8_t)sum;
++	p[34] = (uint8_t)(from >> 8);
++	p[35] = (uint8_t)from;
++	p[36] = (uint8_t)(to >> 8);
++	p[37] = (uint8_t)to;
++	p[38] = (uint8_t)((len + 8) >> 8);
++	p[39] = (uint8_t)(len + 8);                     /* no checksum: 0 */
++	e = mbuf_gethdr(MBUF_WAITOK, MBUF_TYPE_DATA, &m);
++	if (e == 0) {
++		e = mbuf_mclget(MBUF_WAITOK, MBUF_TYPE_DATA, &m);
++	}
++	if (e != 0 || mbuf_maxlen(m) < len + 42) {
++		if (m != NULL) {
++			mbuf_freem(m);
++		}
++		return e ? e : EMSGSIZE;
++	}
++	memcpy(mbuf_data(m), p, len + 42);
++	mbuf_setlen(m, len + 42);
++	mbuf_pkthdr_setlen(m, len + 42);
++	return ifnet_output_raw(ud.ifp, PF_INET, m);
++}
++
++/*
+  * A new USB identity is a new network adapter for the PC, without an address, and giving it one takes an
+  * administrator. So answer its DHCP question: 192.168.7.1 is yours, no router, no name server.
+  */
+ static void
+ ud_dhcp_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	static uint8_t q[1024], a[300];
++	static uint8_t q[1024], frame[42 + 300];
++	uint8_t *a = frame + 42;
+ 	socket_t so = NULL;
+-	struct sockaddr_in me, to;
++	struct sockaddr_in me;
+ 	int one = 1;
+ 	unsigned idx = ifnet_index(ud.ifp);
+ 	bzero(&me, sizeof(me));
+ 	me.sin_len = sizeof(me);
+ 	me.sin_family = AF_INET;
+ 	me.sin_port = htons(67);
+-	to = me;
+-	to.sin_port = htons(68);
+-	to.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+ 	ud_sleep_ms(5000);
+ 	errno_t e = sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &so);
+ 	if (e == 0) {
+@@ -1465,7 +1527,7 @@
+ 		want = want ? want : be32r(q + 12);
+ 		bool no = type == 3 && want != 0xc0a80701;
+ 		static const uint8_t opt[] = { 53, 1, 0, 54, 4, 192, 168, 7, 2, 51, 4, 0, 1, 0x51, 0x80, 1, 4, 255, 255, 255, 0, 255 };
+-		bzero(a, sizeof(a));
++		bzero(a, 300);
+ 		memcpy(a, q, 12);                               /* type of address, its number for this question */
+ 		a[0] = 2;
+ 		a[3] = 0;
+@@ -1479,10 +1541,7 @@
+ 			be32w(a + 16, 0xc0a80701);
+ 			be32w(a + 20, 0xc0a80702);
+ 		}
+-		struct iovec aiov = { .iov_base = a, .iov_len = sizeof(a) };
+-		struct msghdr amsg = { .msg_name = &to, .msg_namelen = sizeof(to), .msg_iov = &aiov, .msg_iovlen = 1 };
+-		size_t sent = 0;
+-		e = sock_send(so, &amsg, 0, &sent);
++		e = ud_send_udp_all(frame, 300, 67, 68);
+ 		printf("SWEET USB: the PC asks for an address (%u): answer %u, error %d\n", type, a[242], e);
+ 		e = 0;
+ 	}
+@@ -1635,7 +1694,7 @@
+ 
+ /* 0352: off the bus for a second, and back as the other device */
+ static bool ud_hw_start(void);
+-extern boolean_t PEGetModelName(char *name, int maxLength);     /* IOPlatformExpert.cpp */
++extern boolean_t PEGetMachineName(char *name, int maxLength);     /* IOPlatformExpert.cpp */
+ static void
+ ud_switch(void)
+ {
+@@ -1656,7 +1715,7 @@
+ 	if (iphone) {                                   /* its version is the model's: "iPhone10,3" is 10.03 */
+ 		char model[32] = { 0 };
+ 		uint32_t v[2] = { 0, 0 }, k = 0;
+-		(void)PEGetModelName(model, sizeof(model) - 1);
++		(void)PEGetMachineName(model, sizeof(model) - 1);
+ 		for (const char *c = model; *c != 0 && k < 2; c++) {
+ 			if (*c >= '0' && *c <= '9') {
+ 				v[k] = v[k] * 10 + (uint32_t)(*c - '0');
