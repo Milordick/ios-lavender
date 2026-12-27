@@ -2331,6 +2331,12 @@ main(int argc, char **argv)
 		mic_test(&d);
 		return 0;
 	}
+	if (gotext[0] == 'n' && gotext[1] == 'e' && gotext[2] == 't') {
+		extern void net_test(struct sg_device *, const char *);     /* nettest.c */
+		(void)sg_open(&d);
+		net_test(&d, gotext + 3);
+		return 0;
+	}
 	if (gotext[0] == 'p' && gotext[1] == 'h' && gotext[2] == 'o') {
 		(void)sg_open(&d);
 		photo_add(&d);

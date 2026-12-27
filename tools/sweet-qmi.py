@@ -8,6 +8,10 @@
     python tools/sweet-qmi.py online|offline        # radio on, or flight mode
     python tools/sweet-qmi.py sms TEXT              # send a text to $SWEET_NUMBER
     python tools/sweet-qmi.py call SECS             # ring $SWEET_NUMBER, hang up after SECS
+    python tools/sweet-qmi.py sim                   # use the SIM that is in the phone as the primary one
+    python tools/sweet-qmi.py data on GOFILE [N]    # open mobile data on pdp_ipN (kernel 0340), write the go file
+                                                    # ("net ...", tools/ios/nettest.c) that sets the address
+    python tools/sweet-qmi.py data off [N]          # close it
 
 SWEET_NUMBER is read from the environment only (+ and digits) and never printed.
 
@@ -198,6 +202,55 @@ def ring(secs):
             print('hung up' if call(9, 0x21, [(1, bytes([cid]))], timeout=15, quiet=True)[0] == 0 else 'HANGING UP FAILED')
 
 
+def sim():
+    """the first slot with a SIM or USIM application becomes the primary one"""
+    e, t = call(0xb, 0x2f)
+    v, o = t[0x10], 9
+    for c in range(v[8]):
+        na = v[o + 5]
+        o += 6
+        for _ in range(na):
+            ty, al = v[o], v[o + 6]
+            aid = v[o + 7:o + 7 + al]
+            o += 14 + al
+            if ty in (1, 2):
+                e, t = call(0xb, 0x38, [(1, bytes([0, 1])), (0x10, bytes([c + 1, len(aid)]) + aid)], timeout=10)
+                return print('slot %d is the primary SIM' % (c + 1) if e == 0 else 'slot %d: error %s' % (c + 1, e))
+    print('no SIM found')
+
+
+EP = struct.pack('<2I', 4, 1)           # endpoint: embedded (the IPA), interface 1
+
+
+def step(what, r):
+    if r[0] != 0:
+        end = ' '.join('%02x=%s' % (k, v.hex()) for k, v in r[1].items() if k in (0x10, 0x11))
+        sys.exit('%s: error %s %s' % (what, r[0], end))
+    print('%s: ok' % what)
+    return r[1]
+
+
+def data_on(out, n):
+    """IPv4 with the modem's own default profile; WDS client 4 + n keeps the connection"""
+    u, k = struct.Struct('<I').pack, 4 + n
+    # the modem takes no format before its data port is open: IPA pipes 4 (to it) and 5 (from it)
+    step('data port', call(0x2f, 0x20, [(0x11, b'\1' + EP + struct.pack('<2I', 4, 5))]))
+    step('data format', call(0x1a, 0x20, [(0x10, b'\0'), (0x11, u(2)), (0x12, u(5)), (0x13, u(5)), (0x15, u(1)), (0x16, u(1504)), (0x17, EP)]))
+    step('channel %d' % (n + 1), call(1, 0xa2, [(0x10, EP), (0x11, bytes([n + 1])), (0x13, u(1))], k=k))
+    # after the channel, which puts the client back on the other SIM: the primary subscription ("sim")
+    step('primary SIM', call(1, 0xaf, [(1, u(1))], k=k))
+    step('IPv4', call(1, 0x4d, [(1, b'\x04')], k=k))
+    e, t = call(1, 0x49, [(1, b'\0\0')], k=k)      # default 3GPP profile
+    prof = [(0x31, t[1][:1])] if e == 0 and 1 in t else []
+    t = step('connection (%s profile)' % ('default' if prof else 'no'), call(1, 0x20, [(0x19, b'\x04')] + prof, k=k, timeout=60))
+    t = step('settings', call(1, 0x2d, [(0x10, u(0xffffffff))], k=k))
+    ip = lambda x: '.'.join(map(str, reversed(t[x]))) if x in t else None
+    print('address %s, DNS %s, MTU %s' % ('given' if ip(0x1e) else 'MISSING', 'given' if ip(0x15) else 'MISSING',
+                                          struct.unpack('<I', t[0x29])[0] if 0x29 in t else '?'))
+    if ip(0x1e) and ip(0x15):
+        open(out, 'w', newline='').write('net pdp_ip%d %s %s\n' % (n, ip(0x1e), ip(0x15)))
+
+
 if __name__ == '__main__':
     a = [x for x in sys.argv[1:] if x != '--show']
     vals = '--show' in sys.argv
@@ -219,6 +272,14 @@ if __name__ == '__main__':
         sms(a[1])
     elif a[:1] == ['call'] and len(a) == 2:
         ring(min(float(a[1]), 60))
+    elif a[:1] == ['sim']:
+        sim()
+    elif a[:2] == ['data', 'on'] and len(a) in (3, 4):
+        data_on(a[2], int(a[3]) if len(a) == 4 else 0)
+    elif a[:2] == ['data', 'off']:
+        n = int(a[2]) if len(a) == 3 else 0
+        e = struct.unpack('<i', ask(b'SQMT' + struct.pack('<I', (4 + n) << 8 | 1), b'SQMU'))[0]    # its client goes away
+        print('closed' if e == 0 else 'error %d' % e)
     elif a[:1] == ['raw']:
         e, t = call(int(a[1], 16), int(a[2], 16), [(int(x.split('=')[0], 16), bytes.fromhex(x.split('=')[1])) for x in a[3:]])
         print('error', e, ' '.join('%02x=%s' % (k, v.hex() if vals else '%dB' % len(v)) for k, v in t.items()))

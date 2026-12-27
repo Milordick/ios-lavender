@@ -92,6 +92,7 @@ def ipa_node():
         ('reg', u64(0x147c0000, 0xf000, 0x14784000, 0x27000)),          # registers, BAM
         ('smmu-streams', u32(0x19c0, 0x19c2)),                          # apps, microcontroller
         ('rpm-clock', u32(0x617069, 0, 150000)),                        # "ipa", id, kHz
+        ('network-interfaces', u32(5)),                                 # pdp_ip0 to 4, as an iPhone
         ('pipes', u32(2, 3, 4, 5)),                                     # LAN rx, commands, WAN tx, WAN rx
         # v4/v6 filters, size; v4/v6 routes, size, modem's last, our first; modem headers, size;
         # compression, size; modem memory, size; end
