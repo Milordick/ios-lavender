@@ -87,6 +87,7 @@ static void say(const char *f, ...)
     }
 }
 
+static char show[2048];                         /* see LOG_ON below */
 static uint16_t get16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 
@@ -132,6 +133,132 @@ static int kernel_send(uint32_t client, const void *m, uint32_t len)
         say("SweetBaseband: service %#x: send failed: %#x\n", client & 0xff, e);
     }
     return e == 0;
+}
+
+/* with the log on: the shape of a SIM message. Contents only of what names no one: sessions, slots, card states */
+static void sim_shape(const char *way, const uint8_t *m, uint32_t len)
+{
+    char out[300];
+    size_t n = 0;
+    if (show[0] == 0 || len < 7) {
+        return;
+    }
+    uint16_t msg = get16(m + 3);
+    int states = msg == 0x2f || msg == 0x32;    /* card status */
+    for (uint32_t i = 7; i + 3 <= len && n + 40 < sizeof(out); i += 3u + get16(m + i + 1)) {
+        uint32_t l = get16(m + i + 1);
+        n += (size_t)snprintf(out + n, sizeof(out) - n, " %x/%u", m[i], l);
+        uint32_t some = states ? 24 : m[0] == 0 && m[i] == 1 ? 2 : m[i] == 2 && m[0] == 2 ? 4 : 0;
+        for (uint32_t k = 0; k < some && k < l && i + 3 + k < len && n + 4 < sizeof(out); k++) {
+            n += (size_t)snprintf(out + n, sizeof(out) - n, "%c%02x", k ? '.' : '=', m[i + 3 + k]);
+        }
+    }
+    out[n] = 0;
+    say("SweetBaseband: SIM %s %#x:%s\n", way, msg, out);
+}
+
+/*
+ * The phone has two SIM slots, this iPhone one: it looks at the first only. So it is told of one slot, the one the
+ * modem took its primary SIM from (or else the first with a card in it), and the slots it names are translated.
+ */
+static int sim_slot;                            /* 0: the first */
+
+/* card status, answer or news: leaves the one slot; returns the new length */
+static uint32_t sim_one_slot(uint8_t *m, uint32_t len)
+{
+    uint8_t *t = NULL, one[512];
+    uint32_t tl = 0, at[8], end[8], n = 0;
+    for (uint32_t i = 7; i + 3 <= len; i += 3u + get16(m + i + 1)) {
+        if (m[i] == 0x10 && i + 3 + get16(m + i + 1) <= len) {
+            t = m + i + 3;
+            tl = get16(m + i + 1);
+        }
+    }
+    if (t == NULL || tl < 9 || t[8] < 2 || t[8] > 8) {
+        return len;
+    }
+    n = t[8];
+    uint32_t p = 9;
+    int with_card = -1;
+    for (uint32_t s = 0; s < n; s++) {          /* five bytes and the number of applications, then those */
+        at[s] = p;
+        if (p + 6 > tl) {
+            return len;
+        }
+        if (t[p] == 1 && with_card < 0) {
+            with_card = (int)s;
+        }
+        uint32_t apps = t[p + 5];
+        p += 6;
+        while (apps-- != 0) {
+            if (p + 7 > tl || p + 7 + t[p + 6] + 7 > tl) {
+                return len;
+            }
+            p += 7u + t[p + 6] + 7;
+        }
+        end[s] = p;
+    }
+    uint32_t chosen = t[1] < n ? t[1] : with_card >= 0 ? (uint32_t)with_card : 0;
+    if (sim_slot != (int)chosen) {
+        say("SweetBaseband: the SIM is in slot %u of %u\n", chosen + 1, n);
+        sim_slot = (int)chosen;
+    }
+    /* the message again, in place: it only gets shorter */
+    uint32_t w = 7;
+    for (uint32_t i = 7, l; i + 3 <= len; i += 3 + l) {
+        l = get16(m + i + 1);
+        if (i + 3 + l > len || l > sizeof(one)) {
+            return len;
+        }
+        uint8_t type = m[i], *v = m + i + 3;
+        uint32_t o = l;
+        memcpy(one, v, l);
+        if (v == t) {
+            for (int k = 0; k < 8; k += 2) {    /* application and slot of the four sessions */
+                if (v[k + 1] == chosen) {
+                    one[k + 1] = 0;
+                } else {
+                    one[k] = one[k + 1] = 0xff;
+                }
+            }
+            one[8] = 1;
+            o = 9 + end[chosen] - at[chosen];
+            memcpy(one + 9, v + at[chosen], end[chosen] - at[chosen]);
+        } else if (l > 1 && v[0] == n && (l - 1) % n == 0) {        /* another list with one entry for each slot */
+            uint32_t e = (l - 1) / n;
+            one[0] = 1;
+            memcpy(one + 1, v + 1 + chosen * e, e);
+            o = 1 + e;
+        }
+        m[w] = type;
+        put16(m + w + 1, o);
+        /* what comes next is not touched: w never passes i */
+        memcpy(m + w + 3, one, o);
+        w += 3 + o;
+    }
+    put16(m + 5, w - 7);
+    return w;
+}
+
+/* a request: the slot, or the session of a slot, it names */
+static void sim_request(uint8_t *m, uint32_t len)
+{
+    uint16_t msg = get16(m + 3);
+    int session = msg == 0x20 || msg == 0x21 || msg == 0x22 || msg == 0x23 || msg == 0x24 || (msg >= 0x25 && msg <= 0x29) ||
+        msg == 0x2a || msg == 0x2b || msg == 0x2c || msg == 0x34;
+    int slot = msg == 0x30 || msg == 0x31 || msg == 0x3b || msg == 0x3f || msg == 0x41 || msg == 0x42;
+    if (sim_slot != 1) {
+        return;                                 /* the first; and only two have session numbers */
+    }
+    for (uint32_t i = 7; i + 4 <= len; i += 3u + get16(m + i + 1)) {
+        uint8_t *v = m + i + 3;
+        if (session && m[i] == 1 && (v[0] == 4 || v[0] == 6 || v[0] == 8)) {
+            v[0]++;                             /* card, application or channel in slot 1: in slot 2 */
+        }
+        if (((slot && m[i] == 1) || (msg == 0x38 && m[i] == 0x10)) && v[0] == 1) {
+            v[0] = 2;
+        }
+    }
 }
 
 /* does the modem have this service? asked anew for one not seen yet, as they come up one after another */
@@ -289,6 +416,15 @@ static int frame(int l, const uint8_t *q, uint32_t len)
     }
     /* The numbers from 0xe0 on are for each maker's own services. Apple's are not in this modem, and what it has
      * under the same numbers is something else. The same answer for a service it does not have at all. */
+    if (svc == 0xb) {
+        static uint8_t copy[MAX_MSG];
+        sim_shape("asks", m, len);
+        if (len <= sizeof(copy)) {
+            memcpy(copy, m, len);
+            sim_request(copy, len);
+            m = copy;
+        }
+    }
     int sent = svc < 0xe0 && modem_has(svc) && kernel_send((uint32_t)client << 8 | svc, m, len);
     if (!sent) {
         uint8_t r[14] = { 2, m[1], m[2], m[3], m[4], 7, 0, 2, 4, 0, 1, 0, 0x5e, 0 };    /* not supported */
@@ -398,6 +534,13 @@ static void *reader(void *arg)
         if (have != total) {
             say("SweetBaseband: service %#x: a message of %u bytes was cut\n", svc, total);
             continue;
+        }
+        if (svc == 0xb && k != 0) {
+            sim_shape(m[0] == 2 ? "answers" : "tells", m, total);
+            if ((m[0] == 2 && get16(m + 3) == 0x2f) || (m[0] == 4 && get16(m + 3) == 0x32)) {
+                total = sim_one_slot(m, total);
+                sim_shape("shown as", m, total);
+            }
         }
         /* requests the modem refused: numbers only */
         for (uint32_t i = 7; m[0] == 2 && i + 7 <= total; i += 3u + get16(m + i + 1)) {
@@ -519,7 +662,6 @@ static int sweet_pdp_register(void *me, void *handler) { (void)me; (void)handler
  * in (numbers, SIM and cell identities). Each one at most three times. The lines of that file name the start of
  * formats whose values are shown too: for states and names of modules only.
  */
-static char show[2048];
 
 static int shown(const char *format)
 {
