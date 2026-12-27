@@ -56,6 +56,11 @@ extern int should_boot(void) __asm__("__ZN12capabilities2bb3abm10shouldBootEv");
 extern int has_trailer(void) __asm__("__ZN12capabilities2bb3ipc25supportsIPMetadataTrailerEv");
 /* ApplePDPHelper: Apple's driver for its data interfaces, which is not here */
 extern void *pdp_instance(void) __asm__("__ZN23ApplePDPHelperInterface11getInstanceEv");
+extern int files_create(void) __asm__("_BBUFSServerCreate");
+extern int files_start(void) __asm__("_BBUFSServerStart");
+extern int files_flush(void) __asm__("_BBUFSServerFlush");
+extern int files_flushing(void) __asm__("_BBUFSServerFlushInProgress");
+extern int files_stop(void) __asm__("_BBUFSServerStop");
 extern int pdp_register(void *me, void *handler) __asm__("__ZN23ApplePDPHelperInterface23registerHandlerInternalEPNS_7HandlerE");
 extern void pdp_construct(void *me) __asm__("__ZN23ApplePDPHelperInterfaceC1Ev");
 
@@ -260,7 +265,17 @@ static int frame(int l, const uint8_t *q, uint32_t len)
         deliver(l, svc, client, r, sizeof(r));
         return 1;
     }
-    return kernel_send((uint32_t)client << 8 | svc, m, len);
+    /* The numbers from 0xe0 on are for each maker's own services. Apple's are not in this modem, and what it has
+     * under the same numbers is something else. The same answer for a service it does not have at all. */
+    int sent = svc < 0xe0 && kernel_send((uint32_t)client << 8 | svc, m, len);
+    if (!sent) {
+        uint8_t r[14] = { 2, m[1], m[2], m[3], m[4], 7, 0, 2, 4, 0, 1, 0, 0x5e, 0 };    /* not supported */
+        if (svc < 0xe0) {
+            say("SweetBaseband: service %#x message %#x could not be sent\n", svc, get16(m + 3));
+        }
+        deliver(l, svc, client, r, sizeof(r));
+    }
+    return 1;
 }
 
 static int sweet_write(struct transport *t, const void *buf, uint32_t len, uint32_t *done, uint32_t n, uint32_t ms, done_fn cb)
@@ -357,6 +372,15 @@ static void *reader(void *arg)
             say("SweetBaseband: service %#x: a message of %u bytes was cut\n", svc, total);
             continue;
         }
+        /* requests the modem refused: numbers only */
+        for (uint32_t i = 7; m[0] == 2 && i + 7 <= total; i += 3u + get16(m + i + 1)) {
+            if (m[i] == 2 && get16(m + i + 3) != 0) {
+                say("SweetBaseband: service %#x message %#x: refused, %#x\n", svc, get16(m + 3), get16(m + i + 5));
+            }
+            if (m[i] == 2) {
+                break;
+            }
+        }
         pthread_mutex_lock(&lock);
         if (k != 0 && owner[svc][k]) {
             deliver(owner[svc][k] - 1, (uint8_t)svc, (uint8_t)k, m, total);
@@ -387,11 +411,30 @@ static int open_kernel(void)
     return 1;
 }
 
+/*
+ * The channel for the modem's files, which on an iPhone come from here. Ours come from the kernel (its "rmtfs"), so
+ * the channel is open and silent, and Apple's file server has nothing to do.
+ */
+static int idle_call(void) { return 0; }
+static int idle_free(struct transport *t) { (void)t; return 1; }
+static int files_yes(void) { return 1; }
+
 static int sweet_create(struct transport *t, struct params *p)
 {
     int l = 0;
-    if (t == NULL || p == NULL || p->read == NULL) {
+    if (t == NULL || p == NULL) {
         return 0;
+    }
+    if (p->read == NULL) {
+        void **f = (void **)t;
+        memset(t, 0, sizeof(*t));
+        for (int i = 0; i < 6; i++) {
+            f[i] = (void *)idle_call;
+        }
+        t->free = idle_free;
+        t->link = LINKS;                        /* none */
+        say("SweetBaseband: interface %u open, silent\n", p->interface);
+        return 1;
     }
     memset(t, 0, sizeof(*t));
     pthread_mutex_lock(&lock);
@@ -525,6 +568,11 @@ static const struct { const void *new, *old; const char *name; } hooks[] = {
     { (const void *)sweet_has_trailer, (const void *)has_trailer, "trailer" },
     { (const void *)sweet_pdp_instance, (const void *)pdp_instance, "pdp helper" },
     { (const void *)sweet_pdp_register, (const void *)pdp_register, "pdp events" },
+    { (const void *)files_yes, (const void *)files_create, "files create" },
+    { (const void *)files_yes, (const void *)files_start, "files start" },
+    { (const void *)files_yes, (const void *)files_flush, "files flush" },
+    { (const void *)files_yes, (const void *)files_stop, "files stop" },
+    { (const void *)idle_call, (const void *)files_flushing, "files flushing" },
 };
 
 static int hook(const void *old, const void *new)
