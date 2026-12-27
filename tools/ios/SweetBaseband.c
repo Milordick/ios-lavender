@@ -17,6 +17,8 @@
 #include <IOKit/IOKitLib.h>
 #include <Block.h>
 #include <dispatch/dispatch.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -51,6 +53,11 @@ _Static_assert(__builtin_offsetof(struct params, read) == 0x30 && __builtin_offs
 
 extern int TelephonyBasebandPCITransportCreate(struct transport *t, struct params *p);
 extern int should_boot(void) __asm__("__ZN12capabilities2bb3abm10shouldBootEv");        /* libBasebandCapabilities */
+extern int has_trailer(void) __asm__("__ZN12capabilities2bb3ipc25supportsIPMetadataTrailerEv");
+/* ApplePDPHelper: Apple's driver for its data interfaces, which is not here */
+extern void *pdp_instance(void) __asm__("__ZN23ApplePDPHelperInterface11getInstanceEv");
+extern int pdp_register(void *me, void *handler) __asm__("__ZN23ApplePDPHelperInterface23registerHandlerInternalEPNS_7HandlerE");
+extern void pdp_construct(void *me) __asm__("__ZN23ApplePDPHelperInterfaceC1Ev");
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static io_connect_t conn;
@@ -409,19 +416,148 @@ static int sweet_create(struct transport *t, struct params *p)
     return 1;
 }
 
+/* news of the PCI link: there is none. An empty shared pointer (returned through x8), which the caller knows as
+ * "could not create"; Apple's own function crashes without the device */
+extern void pci_listener(void) __asm__("__ZN3pci5event8Listener6createEN8dispatch5blockIU13block_pointerFvNS0_4typeEONSt3__112basic_stringIcNS5_11char_traitsIcEENS5_9allocatorIcEEEEjEEEP11__CFRunLoop");
+__attribute__((naked)) static void sweet_pci_listener(void)
+{
+    __asm__("stp xzr, xzr, [x8]\n ret");
+}
+
 /* the kernel has started the modem already: Apple's manager then goes straight to "ready" ("Faking bootup") */
 static int sweet_should_boot(void)
 {
     say("SweetBaseband: the modem runs already\n");
+    /* a modem takes seconds to boot, and the part that opens the link listens for "booted" only after a while:
+     * sooner, and it never hears of it */
+    sleep(4);
     return 0;
 }
 
-__attribute__((used, section("__DATA,__interpose"))) static const struct { const void *new, *old; } interpose[] = {
-    { (const void *)sweet_create, (const void *)TelephonyBasebandPCITransportCreate },
-    { (const void *)sweet_should_boot, (const void *)should_boot },
+/* our data path (IPA, QMAP) puts no such trailer on packets */
+static int sweet_has_trailer(void) { return 0; }
+
+/* Without the driver there is no object, and its users do not look; with one that has no driver open, every method
+ * says so and returns false. */
+static uint64_t pdp_object[128];
+static void *sweet_pdp_instance(void) { return pdp_object; }
+/* the one that asserts instead: its events never come */
+static int sweet_pdp_register(void *me, void *handler) { (void)me; (void)handler; return 0; }
+
+/*
+ * With /private/var/sweet-radio-log there: what Apple's code logs, but only the format strings, never what is filled
+ * in (numbers, SIM and cell identities). Each one at most three times. The lines of that file name the start of
+ * formats whose values are shown too: for states and names of modules only.
+ */
+static char show[2048];
+
+static int shown(const char *format)
+{
+    for (const char *l = show; *l != 0;) {
+        size_t n = strcspn(l, "\n");
+        if (n >= 6 && strncmp(l, format, n) == 0) {
+            return 1;
+        }
+        l += n + (l[n] == '\n');
+    }
+    return 0;
+}
+
+/* the values of a log call: flags, count, then type, size and bytes of each */
+static void show_values(const char *format, const uint8_t *b, uint32_t size)
+{
+    char out[400];
+    size_t n = 0;
+    uint32_t at = 2;
+    for (int i = 0; size >= 2 && i < b[1] && at + 2 <= size && n < sizeof(out) - 1; i++) {
+        uint32_t kind = b[at] >> 4, len = b[at + 1];
+        if (at + 2 + len > size) {
+            break;
+        }
+        uint64_t v = 0;
+        memcpy(&v, b + at + 2, len < 8 ? len : 8);
+        if (kind == 2 && len == 8) {
+            n += (size_t)snprintf(out + n, sizeof(out) - n, " [%.60s]", v ? (const char *)v : "(null)");
+        } else if (kind == 0) {
+            n += (size_t)snprintf(out + n, sizeof(out) - n, " [%lld]", (long long)v);
+        } else {
+            n += (size_t)snprintf(out + n, sizeof(out) - n, " [?]");
+        }
+        at += 2 + len;
+    }
+    out[n < sizeof(out) ? n : sizeof(out) - 1] = 0;
+    say("val %.60s:%s\n", format, out);
+}
+
+#define LOG_ON      "/private/var/sweet-radio-log"
+extern void os_log_impl_(void) __asm__("__os_log_impl");
+extern void os_log_error_(void) __asm__("__os_log_error_impl");
+extern void os_log_fault_(void) __asm__("__os_log_fault_impl");
+static void sweet_log(void *dso, void *log, uint8_t type, const char *format, uint8_t *buf, uint32_t size)
+{
+    static struct { const char *f; int n; } seen[4096];
+    (void)dso; (void)log;
+    if (format == NULL) {
+        return;
+    }
+    if (shown(format)) {
+        show_values(format, buf, size);
+        return;
+    }
+    uint32_t i = (uint32_t)((uintptr_t)format * 0x9e3779b1u) >> 20;
+    if (seen[i].f != format) {
+        seen[i].f = format;
+        seen[i].n = 0;
+    }
+    if (seen[i].n++ < 3) {
+        say("fmt %d %s\n", type, format);
+    }
+}
+
+/*
+ * In the shared cache calls go straight to the function, not through a pointer, so dyld's interposing does not reach
+ * them. The first four instructions of each function become a jump to ours, in this process's own copy of the page.
+ */
+static const struct { const void *new, *old; const char *name; } hooks[] = {
+    { (const void *)sweet_create, (const void *)TelephonyBasebandPCITransportCreate, "transport" },
+    { (const void *)sweet_should_boot, (const void *)should_boot, "boot" },
+    { (const void *)sweet_pci_listener, (const void *)pci_listener, "pci events" },
+    { (const void *)sweet_has_trailer, (const void *)has_trailer, "trailer" },
+    { (const void *)sweet_pdp_instance, (const void *)pdp_instance, "pdp helper" },
+    { (const void *)sweet_pdp_register, (const void *)pdp_register, "pdp events" },
 };
+
+static int hook(const void *old, const void *new)
+{
+    struct { uint32_t ldr, br; uint64_t to; } __attribute__((packed)) jump = { 0x58000050, 0xd61f0200, (uint64_t)new };     /* ldr x16, 8; br x16 */
+    vm_address_t a = (vm_address_t)old, page = a & ~(vm_address_t)(vm_page_size - 1);
+    vm_size_t size = ((a + sizeof(jump) - 1) & ~(vm_address_t)(vm_page_size - 1)) + vm_page_size - page;
+    kern_return_t e = vm_protect(mach_task_self(), page, size, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    if (e == 0) {
+        memcpy((void *)a, &jump, sizeof(jump));
+        e = vm_protect(mach_task_self(), page, size, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+        sys_icache_invalidate((void *)a, sizeof(jump));
+    }
+    return e;
+}
 
 __attribute__((constructor)) static void loaded(void)
 {
-    say("SweetBaseband: loaded\n");
+    pdp_construct(pdp_object);
+    for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+        int e = hook(hooks[i].old, hooks[i].new);
+        if (e) {
+            say("SweetBaseband: %s: not hooked: %d\n", hooks[i].name, e);
+        }
+    }
+    int list = open(LOG_ON, O_RDONLY);
+    if (list >= 0) {
+        ssize_t got = read(list, show, sizeof(show) - 1);
+        show[got > 0 ? got : 0] = 0;
+        close(list);
+        (void)hook((const void *)os_log_impl_, (const void *)sweet_log);
+        (void)hook((const void *)os_log_error_, (const void *)sweet_log);
+        (void)hook((const void *)os_log_fault_, (const void *)sweet_log);
+    }
+    say("SweetBaseband: loaded, trailer %d\n", has_trailer());
 }

@@ -2196,6 +2196,24 @@ virtual_audio(struct sg_device *d, int on)
 	sg_log(d, t);
 }
 
+/* "cc": CommCenter starts again, with sweet-SweetBaseband.new if it is there (a new file, not new contents in the
+ * old one: the kernel keeps the signature of a file it has run) */
+static void
+restart_commcenter(struct sg_device *d)
+{
+	static int pids[2048];
+	char name[64], t[120];
+	int r = rename("/private/var/sweet-SweetBaseband.new", "/private/var/sweet-SweetBaseband.dylib"), k = -1;
+	int n = proc_listallpids(pids, sizeof(pids));
+	for (int i = 0; i < n && i < 2048; i++) {
+		if (proc_name(pids[i], name, sizeof(name)) > 0 && strcmp(name, "CommCenter") == 0) {
+			k = kill(pids[i], 9);
+		}
+	}
+	snprintf(t, sizeof(t), "mtldev: new modem library: %d; CommCenter stopped: %d", r, k);
+	sg_log(d, t);
+}
+
 static void
 run_child(struct sg_device *d, char *text)
 {
@@ -2309,6 +2327,11 @@ main(int argc, char **argv)
 	if (gotext[0] == 'a' && gotext[1] == 'u' && gotext[2] == 'd') {
 		(void)sg_open(&d);
 		install_audio(&d);
+		return 0;
+	}
+	if (gotext[0] == 'c' && gotext[1] == 'c') {
+		(void)sg_open(&d);
+		restart_commcenter(&d);
 		return 0;
 	}
 	if (gotext[0] == 'v' && gotext[1] == 't') {
