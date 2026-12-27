@@ -6,11 +6,15 @@
     python tools/sweet-qmi.py watch SECS            # indications that arrive
     python tools/sweet-qmi.py raw SVC MSG [TLV=HEX ...]     # numbers in hex; add --show for the values
     python tools/sweet-qmi.py online|offline        # radio on, or flight mode
+    python tools/sweet-qmi.py sms TEXT              # send a text to $SWEET_NUMBER
+    python tools/sweet-qmi.py call SECS             # ring $SWEET_NUMBER, hang up after SECS
+
+SWEET_NUMBER is read from the environment only (+ and digits) and never printed.
 
 The subscriber's numbers (IMSI, ICCID, IMEI, phone number, cell) are not printed:
 "raw" gives lengths only unless --show. Keep such output out of git.
 """
-import socket, struct, sys, time
+import os, re, socket, struct, sys, time
 
 PHONE = ('192.168.7.2', 5142)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -141,6 +145,59 @@ def status():
             print('   LTE signal: rssi %d dBm, rsrp %d dBm, rsrq %d dB, snr %.1f dB' % (rssi, rsrp, rsrq, snr / 10))
 
 
+def number():
+    n = os.environ.get('SWEET_NUMBER', '')
+    if not re.fullmatch(r'\+?\d{3,15}', n):
+        sys.exit('set SWEET_NUMBER to the number first')
+    return n
+
+
+def pdu(num, text):
+    """SMS-SUBMIT, 7-bit, with the SIM's own message centre (leading 00)"""
+    if len(text) > 160 or not re.fullmatch(r"[A-Za-z0-9 .,:;!?'()+/-]*", text):
+        sys.exit('plain text up to 160 characters only')
+    d = num.lstrip('+')
+    e = d + 'F' * (len(d) % 2)
+    addr = bytes([len(d), 0x91 if num[0] == '+' else 0x81]) + bytes(int(e[i + 1] + e[i], 16) for i in range(0, len(e), 2))
+    bits = sum(ord(c) << 7 * i for i, c in enumerate(text))
+    return b'\x00\x01\x00' + addr + bytes([0, 0, len(text)]) + bits.to_bytes((7 * len(text) + 7) // 8, 'little')
+
+
+def sms(text):
+    m = pdu(number(), text)
+    e, t = call(5, 0x20, [(1, struct.pack('<BH', 6, len(m)) + m)], timeout=60)
+    cause = ' '.join('%02x=%s' % (k, v.hex()) for k, v in t.items() if k in (0x10, 0x11, 0x12))
+    print('text sent' if e == 0 else 'text not sent: error %s %s' % (e, cause))
+
+
+CALL = {1: 'originating', 2: 'incoming', 3: 'in conversation', 4: 'progressing', 5: 'ringing there', 6: 'on hold', 7: 'waiting', 8: 'disconnecting', 9: 'ended', 10: 'setup'}
+
+
+def ring(secs):
+    e, t = call(9, 0x20, [(1, number().encode())], timeout=30)
+    if e != 0 or 0x10 not in t:
+        return print('call not started: error', e)
+    cid, last, end = t[0x10][0], None, time.time() + secs
+    print('call started')
+    try:
+        while time.time() < end and last != 9:
+            m = recv()
+            if m is None:
+                time.sleep(0.05)
+                continue
+            d = m[1]
+            v = tlvs(d).get(1, b'')
+            if m[0] & 0xff == 9 and d[0] == 4 and struct.unpack_from('<H', d, 3)[0] == 0x2e and v:
+                for i in range(v[0]):
+                    c = v[1 + 7 * i:8 + 7 * i]
+                    if c[0] == cid and c[1] != last:
+                        last = c[1]
+                        print('  %s' % CALL.get(last, last))
+    finally:
+        if last != 9:
+            print('hung up' if call(9, 0x21, [(1, bytes([cid]))], timeout=15, quiet=True)[0] == 0 else 'HANGING UP FAILED')
+
+
 if __name__ == '__main__':
     a = [x for x in sys.argv[1:] if x != '--show']
     vals = '--show' in sys.argv
@@ -158,6 +215,10 @@ if __name__ == '__main__':
     elif a[:1] in (['online'], ['offline']):
         e, t = call(2, 0x2e, [(1, bytes([0 if a[0] == 'online' else 1]))])
         print('ok' if e == 0 else 'error %s' % e)
+    elif a[:1] == ['sms'] and len(a) == 2:
+        sms(a[1])
+    elif a[:1] == ['call'] and len(a) == 2:
+        ring(min(float(a[1]), 60))
     elif a[:1] == ['raw']:
         e, t = call(int(a[1], 16), int(a[2], 16), [(int(x.split('=')[0], 16), bytes.fromhex(x.split('=')[1])) for x in a[3:]])
         print('error', e, ' '.join('%02x=%s' % (k, v.hex() if vals else '%dB' % len(v)) for k, v in t.items()))

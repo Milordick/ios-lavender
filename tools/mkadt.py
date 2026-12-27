@@ -86,6 +86,19 @@ def node(name, props=(), children=()):
     return n
 
 
+def ipa_node():
+    return node('sweet-ipa', [
+        ('AAPL,phandle', u32(0x49504100)),
+        ('reg', u64(0x147c0000, 0xf000, 0x14784000, 0x27000)),          # registers, BAM
+        ('smmu-streams', u32(0x19c0, 0x19c2)),                          # apps, microcontroller
+        ('rpm-clock', u32(0x617069, 0, 150000)),                        # "ipa", id, kHz
+        ('pipes', u32(2, 3, 4, 5)),                                     # LAN rx, commands, WAN tx, WAN rx
+        # v4/v6 filters, size; v4/v6 routes, size, modem's last, our first; modem headers, size;
+        # compression, size; modem memory, size; end
+        ('memory-map', u32(648, 744, 88, 840, 904, 60, 6, 7, 968, 320, 1296, 512, 1812, 6376, 8192)),
+    ])
+
+
 def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     phys_base, mem_size = ((MID_PHYS_BASE, MID_MEM_SIZE) if midmem else
@@ -241,6 +254,10 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('reg', u64(UFS, UFS_SIZE)),
     ])
 
+    # lavender: the IPA between the modem and the network (kernel 0339). Addresses, streams and
+    # clock as in the phone's own FDT (qcom,ipa@14780000); pipes and memory map are those of IPA v2.6L.
+    ipa = ipa_node()
+
     # pmap_compute_max_asids requires the node even when no overrides are set.
     # An absent pmap-max-asids property selects XNU's own MAX_ASIDS default.
     # No effaceable storage: keybagd then reads /private/var/keybags/systembag.kb
@@ -277,7 +294,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore] if lavender else [] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa] if lavender else [] if qemu else [ufs]))
 
 
 if __name__ == '__main__':
