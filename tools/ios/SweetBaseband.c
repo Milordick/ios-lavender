@@ -23,6 +23,7 @@
 #include <mach-o/getsect.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -792,6 +793,66 @@ static int sweet_free(struct transport *t)
     return 1;
 }
 
+/*
+ * The sound of calls: the kernel connects the earpiece or speaker and the microphone with the modem's voice while a
+ * call is talking. The modem's messages say when: every call's state is in them (3: talking). The name of the
+ * modem's voice session depends on the modem: a file can name another one.
+ */
+#define VOICE_NAME  "/private/var/sweet-radio-voice"
+static _Atomic uint32_t call_flags;             /* 1 talking, 2 the microphone is off */
+static void *call_sound(void *arg)
+{
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    char name[20] = "11C05000";
+    (void)arg;
+    pthread_mutex_lock(&one);
+    FILE *f = fopen(VOICE_NAME, "r");
+    if (f != NULL) {
+        char l[20] = "";
+        if (fgets(l, sizeof(l), f) != NULL && l[strcspn(l, "\r\n")] != 0) {
+            l[strcspn(l, "\r\n")] = 0;
+            strlcpy(name, l, sizeof(name));
+        }
+        fclose(f);
+    }
+    kern_return_t e = 0;
+    for (int i = 0; i < 40; i++) {              /* the last call's sound may still be on its way out */
+        uint64_t c = call_flags;
+        e = IOConnectCallMethod(conn, 3, &c, 1, name, sizeof(name), NULL, NULL, NULL, NULL);
+        if (e != kIOReturnBusy) {
+            say("SweetBaseband: call sound %s, microphone %s: %#x\n", c & 1 ? "on" : "off", c & 2 ? "off" : "on", e);
+            break;
+        }
+        usleep(100000);
+    }
+    pthread_mutex_unlock(&one);
+    return NULL;
+}
+
+static void call_change(uint32_t flags)
+{
+    pthread_t t;
+    if (atomic_exchange(&call_flags, flags) != flags && pthread_create(&t, NULL, call_sound, NULL) == 0) {
+        pthread_detach(t);
+    }
+}
+
+static void call_states(const uint8_t *m, uint32_t total)
+{
+    uint8_t want = m[0] == 4 ? 1 : 0x10;
+    uint32_t on = 0;
+    for (uint32_t i = 7; i + 3 <= total; i += 3u + get16(m + i + 1)) {
+        uint32_t len = get16(m + i + 1);
+        if (m[i] != want || len == 0 || i + 3 + len > total) {
+            continue;
+        }
+        for (uint32_t c = 0; c < m[i + 3] && 1 + 7 * (c + 1) <= len; c++) {
+            on |= m[i + 4 + 7 * c + 1] == 3;    /* seven bytes a call: its number in the modem, its state, ... */
+        }
+    }
+    call_change(on ? (call_flags & 2) | 1 : 0); /* a new call starts with its microphone on */
+}
+
 static void *reader(void *arg)
 {
     static uint8_t m[MAX_MSG];
@@ -847,6 +908,9 @@ static void *reader(void *arg)
         }
         if (svc == 5 && m[0] == 4) {            /* never what is in it */
             say("SweetBaseband: texts, tells %#x: %u bytes, client %u\n", get16(m + 3), total, k);
+        }
+        if (svc == 9 && ((m[0] == 4 && get16(m + 3) == 0x2e) || (m[0] == 2 && get16(m + 3) == 0x2f))) {
+            call_states(m, total);
         }
         /* requests the modem refused: numbers only */
         for (uint32_t i = 7; m[0] == 2 && i + 7 <= total; i += 3u + get16(m + i + 1)) {
@@ -1122,9 +1186,9 @@ static const uint64_t *find_word(const struct mach_header_64 *h, uint64_t value,
     return NULL;
 }
 
-static void hook_activation_needed(void)
+/* puts ours in a slot of a class's method table; "name" starts with a zero byte and the name's length */
+static int hook_method(const char *name, size_t len, int index, void *ours, uint64_t *old)
 {
-    static const char name[] = "\0" "20ActivationController";
     int n = 0, e = -1;
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
@@ -1133,12 +1197,12 @@ static void hook_activation_needed(void)
             continue;
         }
         const char *t = (const char *)getsegmentdata(h, "__TEXT", &size);
-        const char *found = t != NULL ? memmem(t, size, name, sizeof(name)) : NULL;
+        const char *found = t != NULL ? memmem(t, size, name, len) : NULL;
         const uint64_t *type = found != NULL ? find_word(h, (uint64_t)found + 1, NULL) : NULL;
         const uint32_t *code = (const uint32_t *)getsectiondata(h, "__TEXT", "__text", &text);
         for (const uint64_t *v = NULL; type != NULL && (v = find_word(h, (uint64_t)(type - 1), v)) != NULL;) {
             /* the class's own table: "offset to the top" 0, the type, then the methods */
-            uint64_t *slot = (uint64_t *)(uintptr_t)(v + 1 + 10);
+            uint64_t *slot = (uint64_t *)(uintptr_t)(v + 1 + index);
             if (v[-1] != 0 || *slot < (uint64_t)code || *slot >= (uint64_t)code + text) {
                 continue;
             }
@@ -1146,12 +1210,36 @@ static void hook_activation_needed(void)
             n++;
             e = vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
             if (e == 0) {
-                *slot = (uint64_t)(void *)activation_needed;
+                if (old != NULL) {
+                    *old = *slot;
+                }
+                *slot = (uint64_t)ours;
                 vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ);
             }
         }
     }
-    say("SweetBaseband: the modem needs no activation: %d place%s, %d\n", n, n == 1 ? "" : "s", e);
+    return n == 1 && e == 0 ? 0 : n != 1 ? -n - 1 : e;
+}
+
+/* the Mute button: iOS's phone service tells its AudioRoutingController (slot 5); an iPhone's audio driver does the rest */
+static void (*mute_before)(void *, uint32_t);
+static void mute_set(void *self, uint32_t on)
+{
+    on &= 1;
+    say("SweetBaseband: iOS: microphone %s\n", on ? "off" : "on");
+    if (call_flags & 1) {
+        call_change(1 | on << 1);
+    }
+    mute_before(self, on);
+}
+
+static void hook_methods(void)
+{
+    static const char activation[] = "\0" "20ActivationController", routing[] = "\0" "22AudioRoutingController";
+    int e = hook_method(activation, sizeof(activation), 10, (void *)activation_needed, NULL);
+    say("SweetBaseband: the modem needs no activation: %d\n", e);
+    e = hook_method(routing, sizeof(routing), 5, (void *)mute_set, (uint64_t *)(void *)&mute_before);
+    say("SweetBaseband: the Mute button: %d\n", e);
 }
 
 /* the function is found by what it does with its arguments; without exactly one such, nothing is changed */
@@ -1200,7 +1288,7 @@ __attribute__((constructor)) static void loaded(void)
         }
     }
     hook_carrier_info();
-    hook_activation_needed();
+    hook_methods();
     int list = open(LOG_ON, O_RDONLY);
     if (list >= 0) {
         ssize_t got = read(list, show, sizeof(show) - 1);
