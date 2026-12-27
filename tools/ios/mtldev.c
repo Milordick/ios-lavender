@@ -2228,6 +2228,29 @@ ask_telephony(struct sg_device *d)
 	sg_log(d, t);
 }
 
+/* "send N": CommCenter may send texts and call for N seconds (SweetBaseband.c, held_back), 90 at most */
+static void
+allow_sending(struct sg_device *d, const char *text)
+{
+	char t[100];
+	int n = 0, f = open("/private/var/sweet-radio-send", 0x601, 0644);
+	for (; *text >= '0' && *text <= '9' && n < 90; text++) {
+		n = n * 10 + (*text - '0');
+	}
+	n = n > 90 ? 90 : n;
+	if (f >= 0) {
+		close(f);
+	}
+	snprintf(t, sizeof(t), "mtldev: sending allowed for %d s: %s", n, f >= 0 ? "yes" : "no file");
+	sg_log(d, t);
+	for (int i = 0; i < n; i++) {
+		usleep(1000000);
+	}
+	int r = unlink("/private/var/sweet-radio-send");
+	snprintf(t, sizeof(t), "mtldev: sending held back again: %s", r == 0 || access("/private/var/sweet-radio-send", 0) ? "yes" : "NO");
+	sg_log(d, t);
+}
+
 /* "cc": CommCenter starts again, with sweet-SweetBaseband.new if it is there (a new file, not new contents in the
  * old one: the kernel keeps the signature of a file it has run) */
 static void
@@ -2369,6 +2392,11 @@ main(int argc, char **argv)
 	if (gotext[0] == 'c' && gotext[1] == 't') {
 		(void)sg_open(&d);
 		ask_telephony(&d);
+		return 0;
+	}
+	if (strncmp(gotext, "send ", 5) == 0) {
+		(void)sg_open(&d);
+		allow_sending(&d, gotext + 5);
 		return 0;
 	}
 	if (gotext[0] == 'v' && gotext[1] == 't') {

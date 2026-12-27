@@ -16,8 +16,11 @@
  */
 #include <IOKit/IOKitLib.h>
 #include <Block.h>
+#include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -261,6 +264,139 @@ static void sim_request(uint8_t *m, uint32_t len)
     }
 }
 
+/*
+ * Who the SIM is. On an iPhone CommCenter is told by the activation service, out of the record Apple's servers made
+ * for that phone; this phone has none, and without it iOS never looks for the carrier's settings, and texts stay off.
+ * So the few files that say it are remembered as the card answers iOS's own requests. Kept in memory, never logged.
+ */
+static struct { uint16_t file; uint32_t asked, len; uint8_t data[64]; } sim_files[] = {
+    { 0x6f07, 0, 0, { 0 } }, { 0x2fe2, 0, 0, { 0 } }, { 0x6fad, 0, 0, { 0 } }, { 0x6f3e, 0, 0, { 0 } }, { 0x6f3f, 0, 0, { 0 } },
+};
+enum { SIM_IMSI, SIM_ICCID, SIM_AD, SIM_GID1, SIM_GID2, SIM_FILES };
+
+/* the lock is held in both */
+static void sim_file_asked(uint8_t client, const uint8_t *m, uint32_t len)
+{
+    for (uint32_t i = 7; i + 5 <= len; i += 3u + get16(m + i + 1)) {
+        for (int k = 0; m[i] == 2 && k < SIM_FILES; k++) {
+            if (get16(m + i + 3) == sim_files[k].file) {
+                sim_files[k].asked = 1u << 31 | (uint32_t)client << 16 | get16(m + 1);
+            }
+        }
+    }
+}
+
+static void sim_file_answer(uint8_t client, const uint8_t *m, uint32_t len)
+{
+    for (int k = 0; k < SIM_FILES; k++) {
+        if (sim_files[k].asked != (1u << 31 | (uint32_t)client << 16 | get16(m + 1))) {
+            continue;
+        }
+        sim_files[k].asked = sim_files[k].len = 0;
+        for (uint32_t i = 7; i + 5 <= len; i += 3u + get16(m + i + 1)) {
+            uint32_t n = get16(m + i + 3);
+            if (m[i] == 0x11 && n <= sizeof(sim_files[k].data) && i + 5 + n <= len) {
+                memcpy(sim_files[k].data, m + i + 5, n);
+                sim_files[k].len = n;
+            }
+        }
+    }
+}
+
+static void put_text(CFMutableDictionaryRef d, CFStringRef key, const char *text)
+{
+    CFStringRef v = text[0] ? CFStringCreateWithCString(NULL, text, kCFStringEncodingASCII) : NULL;
+    if (v != NULL) {
+        CFDictionarySetValue(d, key, v);
+        CFRelease(v);
+    }
+}
+
+/* two digits in a byte, the low one first */
+static void sim_digits(int k, uint32_t from, char *out, size_t size)
+{
+    size_t n = 0;
+    for (uint32_t i = from; i < sim_files[k].len * 2 && n + 1 < size; i++) {
+        uint8_t v = i & 1 ? sim_files[k].data[i / 2] >> 4 : sim_files[k].data[i / 2] & 15;
+        if (v > 9) {
+            break;
+        }
+        out[n++] = (char)('0' + v);
+    }
+    out[n] = 0;
+}
+
+static CFDictionaryRef sim_carrier_info(void)
+{
+    char imsi[20], iccid[24], code[8], gid[2][2 * 64 + 1], path[128];
+    pthread_mutex_lock(&lock);
+    sim_digits(SIM_IMSI, 3, imsi, sizeof(imsi));        /* after the length and the parity */
+    sim_digits(SIM_ICCID, 0, iccid, sizeof(iccid));
+    uint32_t mnc = sim_files[SIM_AD].len >= 4 ? sim_files[SIM_AD].data[3] & 15 : 0;
+    for (int g = 0; g < 2; g++) {
+        uint32_t n = sim_files[SIM_GID1 + g].len;
+        while (n != 0 && sim_files[SIM_GID1 + g].data[n - 1] == 0xff) {
+            n--;
+        }
+        gid[g][0] = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            snprintf(gid[g] + 2 * i, 3, "%02X", sim_files[SIM_GID1 + g].data[i]);
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    if (strlen(imsi) < 6) {
+        return NULL;
+    }
+    if (mnc != 2 && mnc != 3) {                 /* an old card does not say: the code iOS has a carrier for */
+        snprintf(path, sizeof(path), "/System/Library/Carrier Bundles/iPhone/%.5s", imsi);
+        int two = access(path, F_OK) == 0;
+        snprintf(path, sizeof(path), "/System/Library/Carrier Bundles/iPhone/%.6s", imsi);
+        mnc = !two && access(path, F_OK) == 0 ? 3 : 2;
+    }
+    CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (d != NULL) {
+        put_text(d, CFSTR("InternationalMobileSubscriberIdentity"), imsi);
+        put_text(d, CFSTR("IntegratedCircuitCardIdentity"), iccid);
+        snprintf(code, sizeof(code), "%.3s", imsi);
+        put_text(d, CFSTR("MCC"), code);
+        snprintf(code, sizeof(code), "%.*s", (int)mnc, imsi + 3);
+        put_text(d, CFSTR("MNC"), code);
+        put_text(d, CFSTR("GID1"), gid[0]);
+        put_text(d, CFSTR("GID2"), gid[1]);
+    }
+    return d;
+}
+
+/* CommCenter's own function, in a page of its own: its first four instructions, then on to the rest of it */
+extern char carrier_info_rest[];
+__asm__(".text\n .p2align 14\n _carrier_info_rest: nop\n nop\n nop\n nop\n ldr x16, 1f\n br x16\n 1: .quad 0\n .p2align 14\n");
+
+typedef void carrier_info_fn(void *, uint32_t, CFDictionaryRef *, CFDictionaryRef *, void *, uint32_t, uint32_t, void *);
+static void carrier_info(void *self, uint32_t kind, CFDictionaryRef *who, CFDictionaryRef *activation, void *radio, uint32_t again, uint32_t slot, void *done)
+{
+    CFDictionaryRef ours = NULL;
+    if (kind == 1 && slot == 1 && who != NULL && *who == NULL) {        /* the SIM's carrier */
+        /* asked for when the radio finds a network, which can be before the card is read: up to 3 s for that */
+        for (int i = 0, there = 0; i < 60 && !there; i++) {
+            pthread_mutex_lock(&lock);
+            there = sim_files[SIM_IMSI].len != 0 && sim_files[SIM_ICCID].len != 0;
+            pthread_mutex_unlock(&lock);
+            if (!there) {
+                usleep(50000);
+            }
+        }
+        ours = sim_carrier_info();
+    }
+    if (ours != NULL) {
+        say("SweetBaseband: the carrier's settings go by the SIM card\n");
+        who = &ours;
+    }
+    ((carrier_info_fn *)(void *)carrier_info_rest)(self, kind, who, activation, radio, again, slot, done);
+    if (ours != NULL) {
+        CFRelease(ours);
+    }
+}
+
 /* does the modem have this service? asked anew for one not seen yet, as they come up one after another */
 static int modem_has(uint8_t svc)
 {
@@ -385,6 +521,36 @@ static void control(int l, uint8_t client, const uint8_t *m, uint32_t len)
 }
 
 /* may this go out? texts: raw send, send from memory; calls: dial */
+/*
+ * "Set broadcast activation" with 0: no emergency alerts by cell broadcast (the carrier's bundle has none). The
+ * modem refuses it, alerts being off already, and iOS then never calls texts ready. Such a refusal is told as
+ * done. A request to turn them on gets the modem's own answer. The lock is held in both.
+ */
+static uint32_t alerts_off[4], alerts_n;        /* client << 16 | transaction, + 1 << 31 */
+static void alerts_asked(uint8_t client, const uint8_t *m, uint32_t len)
+{
+    for (uint32_t i = 7; i + 5 <= len; i += 3u + get16(m + i + 1)) {
+        if (m[i] == 1 && get16(m + i + 1) == 2 && m[i + 4] == 0) {
+            alerts_off[alerts_n++ % 4] = 1u << 31 | (uint32_t)client << 16 | get16(m + 1);
+        }
+    }
+}
+
+static void alerts_answer(uint8_t client, uint8_t *m, uint32_t len)
+{
+    uint32_t id = 1u << 31 | (uint32_t)client << 16 | get16(m + 1);
+    for (int k = 0; k < 4; k++) {
+        if (alerts_off[k] == id) {
+            alerts_off[k] = 0;
+            for (uint32_t i = 7; i + 7 <= len; i += 3u + get16(m + i + 1)) {
+                if (m[i] == 2 && get16(m + i + 1) == 4) {
+                    memset(m + i + 3, 0, 4);
+                }
+            }
+        }
+    }
+}
+
 static int held_back(uint8_t svc, const uint8_t *m, uint32_t len)
 {
     uint16_t msg = len >= 7 ? get16(m + 3) : 0;
@@ -422,8 +588,14 @@ static int frame(int l, const uint8_t *q, uint32_t len)
         if (len <= sizeof(copy)) {
             memcpy(copy, m, len);
             sim_request(copy, len);
+            if (get16(copy + 3) == 0x20) {
+                sim_file_asked(client, copy, len);
+            }
             m = copy;
         }
+    }
+    if (svc == 5 && get16(m + 3) == 0x3c) {
+        alerts_asked(client, m, len);
     }
     int sent = svc < 0xe0 && modem_has(svc) && kernel_send((uint32_t)client << 8 | svc, m, len);
     if (!sent) {
@@ -567,6 +739,12 @@ static void *reader(void *arg)
             }
         }
         pthread_mutex_lock(&lock);
+        if (svc == 0xb && m[0] == 2 && get16(m + 3) == 0x20) {
+            sim_file_answer((uint8_t)k, m, total);
+        }
+        if (svc == 5 && m[0] == 2 && get16(m + 3) == 0x3c) {
+            alerts_answer((uint8_t)k, m, total);
+        }
         if (k != 0 && owner[svc][k]) {
             deliver(owner[svc][k] - 1, (uint8_t)svc, (uint8_t)k, m, total);
         }
@@ -773,6 +951,42 @@ static int hook(const void *old, const void *new)
     return e;
 }
 
+/* the function is found by what it does with its arguments; without exactly one such, nothing is changed */
+static void hook_carrier_info(void)
+{
+    static const uint32_t like[] = { 0xd108c3ff, 0xaa0703f8, 0xaa0603fa, 0xaa0503f6 };    /* sub sp, sp, #0x230; mov x24, x7; x26, x6; x22, x5 */
+    const uint32_t *found = NULL;
+    int n = 0;
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        unsigned long size = 0;
+        if (h == NULL || h->filetype != MH_EXECUTE) {
+            continue;
+        }
+        const uint32_t *t = (const uint32_t *)getsectiondata(h, "__TEXT", "__text", &size);
+        for (unsigned long k = 7; t != NULL && k + 4 <= size / 4; k++) {
+            if (memcmp(t + k, like, sizeof(like)) == 0 && t[k - 7] == 0xa9ba6ffc) {     /* stp x28, x27, [sp, #-0x60]! */
+                found = t + k - 7;
+                n++;
+            }
+        }
+    }
+    vm_address_t page = (vm_address_t)carrier_info_rest;
+    if (n != 1 || vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != 0) {
+        say("SweetBaseband: carrier info: not hooked: %d found\n", n);
+        return;
+    }
+    uint64_t rest = (uint64_t)(found + 4);
+    memcpy(carrier_info_rest, found, 16);
+    memcpy(carrier_info_rest + 24, &rest, sizeof(rest));
+    vm_protect(mach_task_self(), page, vm_page_size, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+    sys_icache_invalidate(carrier_info_rest, 32);
+    int e = hook(found, (const void *)carrier_info);
+    if (e) {
+        say("SweetBaseband: carrier info: not hooked: %d\n", e);
+    }
+}
+
 __attribute__((constructor)) static void loaded(void)
 {
     pdp_construct(pdp_object);
@@ -782,6 +996,7 @@ __attribute__((constructor)) static void loaded(void)
             say("SweetBaseband: %s: not hooked: %d\n", hooks[i].name, e);
         }
     }
+    hook_carrier_info();
     int list = open(LOG_ON, O_RDONLY);
     if (list >= 0) {
         ssize_t got = read(list, show, sizeof(show) - 1);
