@@ -23,7 +23,8 @@ extern void *dlsym(void *, const char *);
 extern int snprintf(char *, size_t, const char *, ...);
 extern int open(const char *, int, ...);
 extern long write(int, const void *, unsigned long);
-extern int close(int);
+extern int close(int), access(const char *, int);
+extern char *strstr(const char *, const char *);
 extern int usleep(unsigned int);
 #define M(ret, ...) ((ret (*)(id, SEL, ##__VA_ARGS__))objc_msgSend)
 #define S(n) sel_registerName(n)
@@ -149,6 +150,50 @@ compare(int flip, uint32_t *worst)
 	return n;
 }
 
+/*
+ * Which of these frameworks have all their extensions known to LaunchServices, at the place where they are: a bit each.
+ * Since the database was made anew (go file "lsR") it keeps them over a restart; registering again took minutes.
+ */
+static unsigned
+ls_known_posters(struct sg_device *d, const char *const *fw, unsigned count)
+{
+	void *(*od)(const char *) = (void *(*)(const char *))dlsym((void *)-2, "opendir");
+	uint8_t *(*rd)(void *) = (uint8_t *(*)(void *))dlsym((void *)-2, "readdir");
+	int (*cd)(void *) = (int (*)(void *))dlsym((void *)-2, "closedir");
+	static const char *const sub[] = { "PlugIns", "Extensions" };
+	unsigned have = 0;
+	for (unsigned k = 0; od && rd && cd && k < count; k++) {
+		unsigned all = 0, known = 0;
+		char dir[160], path[300], t[200];
+		for (int s = 0; s < 2; s++) {
+			snprintf(dir, sizeof(dir), "/System/Library/PrivateFrameworks/%s.framework/%s", fw[k], sub[s]);
+			void *f = od(dir);
+			for (uint8_t *e; f && (e = rd(f)) != 0;) {
+				const char *name = (const char *)e + 21;                /* struct dirent: d_name */
+				if (!strstr(name, ".appex")) {
+					continue;
+				}
+				all++;
+				snprintf(path, sizeof(path), "%s/%s", dir, name);
+				id at = M(id, const char *)(objc_getClass("NSString"), S("stringWithUTF8String:"), path);
+				id b = M(id, id)(objc_getClass("NSBundle"), S("bundleWithPath:"), at);
+				id ident = b ? M(id)(b, S("bundleIdentifier")) : 0;
+				id p = ident ? M(id, id)(objc_getClass("LSPlugInKitProxy"), S("pluginKitProxyForIdentifier:"), ident) : 0;
+				id u = p ? M(id)(p, S("bundleURL")) : 0;
+				id where = u ? M(id)(u, S("path")) : 0;
+				known += where && strstr(M(const char *)(where, S("UTF8String")), name) != 0;
+			}
+			if (f) {
+				cd(f);
+			}
+		}
+		have |= (unsigned)(all != 0 && known == all) << k;
+		snprintf(t, sizeof(t), "ls: %s: %u of %u extensions known", fw[k], known, all);
+		sg_log(d, t);
+	}
+	return have;
+}
+
 static volatile int ls_done, ls_ok;
 /*
  * Go file "ls": LaunchServices registers the wallpaper extensions of the
@@ -159,14 +204,20 @@ static volatile int ls_done, ls_ok;
  * com.apple.lsapplicationworkspace.rebuildappdatabases (sign-ent.py).
  */
 void
-ls_register_posters(struct sg_device *d)
+ls_register_posters(struct sg_device *d, int how)
 {
 	static const char *const fw[] = { "WallpaperKit", "GradientPoster", "EmojiPoster", "PhotosUIPrivate", "UnityPoster",
 		"PridePoster", "WatchFacesWallpaperSupport" };
 	char t[300], path[120];
 	dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", 2);
 	id ws = M(id)(objc_getClass("LSApplicationWorkspace"), S("defaultWorkspace"));
+	const unsigned have = how == 2 ? 0 : ls_known_posters(d, fw, sizeof(fw) / sizeof(fw[0]));
+	snprintf(t, sizeof(t), "ls: known already: %#x of %#x", have, (1u << sizeof(fw) / sizeof(fw[0])) - 1);
+	sg_log(d, t);
 	for (unsigned i = 0; i < sizeof(fw) / sizeof(fw[0]); i++) {
+		if (how == 0 || (have >> i & 1)) {
+			continue;
+		}
 		snprintf(path, sizeof(path), "/System/Library/PrivateFrameworks/%s.framework", fw[i]);
 		id s = M(id, const char *)(objc_getClass("NSString"), S("stringWithUTF8String:"), path);
 		id u = M(id, id, int)(objc_getClass("NSURL"), S("fileURLWithPath:isDirectory:"), s, 1);
@@ -366,6 +417,54 @@ xpc_wake(struct sg_device *d, const char *name)
 	}
 	snprintf(t, sizeof(t), "xpc: %s: sent", b);
 	sg_log(d, t);
+}
+
+/* "disk": 1 MB in 16 writes into a file of our own, plain, uncached and flushed each time, where AFC writes and where we do */
+void
+disk_speed(struct sg_device *d)
+{
+	static const char *const dir[] = { "/private/var", "/private/var/mobile/Media/Downloads" };
+	static const char *const how[] = { "plain", "uncached", "flushed each time" };
+	static uint8_t piece[65536];
+	uint64_t (*now)(int) = (uint64_t (*)(int))dlsym((void *)-2, "clock_gettime_nsec_np");
+	int (*ctl)(int, int, ...) = (int (*)(int, int, ...))dlsym((void *)-2, "fcntl");
+	int (*flush)(int) = (int (*)(int))dlsym((void *)-2, "fsync");
+	int (*rm)(const char *) = (int (*)(const char *))dlsym((void *)-2, "unlink");
+	char p[160], t[200];
+	for (unsigned i = 0; i < sizeof(piece); i++) {
+		piece[i] = (uint8_t)(i * 7 + (i >> 8));
+	}
+	for (int k = 0; now && ctl && flush && rm && k < 6; k++) {
+		snprintf(p, sizeof(p), "%s/sweet-disk-speed-test", dir[k / 3]);
+		int f = open(p, 0x601 /* write, create, empty */, 0644), bad = 0;
+		if (f < 0) {
+			snprintf(t, sizeof(t), "disk: %s: cannot make a file", dir[k / 3]);
+			sg_log(d, t);
+			continue;
+		}
+		if (k % 3 == 1) {
+			(void)ctl(f, 48 /* F_NOCACHE */, 1);
+		}
+		uint64_t a = now(4 /* CLOCK_MONOTONIC_RAW */), most = 0;
+		for (int i = 0; i < 16; i++) {
+			uint64_t b = now(4);
+			bad += write(f, piece, sizeof(piece)) != (long)sizeof(piece);
+			if (k % 3 == 2) {
+				bad += flush(f) != 0;
+			}
+			b = now(4) - b;
+			most = b > most ? b : most;
+		}
+		uint64_t w = now(4) - a;
+		a = now(4);
+		bad += flush(f) != 0;
+		uint64_t s = now(4) - a;
+		close(f);
+		bad += rm(p) != 0;
+		snprintf(t, sizeof(t), "disk: %s, %s: 1 MB in %u ms (longest 64 KB %u ms), then flush %u ms, errors %d", dir[k / 3], how[k % 3],
+		    (unsigned)(w / 1000000), (unsigned)(most / 1000000), (unsigned)(s / 1000000), bad);
+		sg_log(d, t);
+	}
 }
 
 void

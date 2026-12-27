@@ -69,12 +69,13 @@ extern int rename(const char *, const char *);
 extern int execv(const char *, char *const *);
 extern int posix_spawn(int *, const char *, const void *, const void *, char *const *, char *const *);
 extern int waitpid(int, int *, int);
-extern void ls_register_posters(struct sg_device *);
+extern void ls_register_posters(struct sg_device *, int);
 extern void ls_query(struct sg_device *);
 extern void ls_rebuild(struct sg_device *);
 extern void app_list(struct sg_device *);
 extern void app_open(struct sg_device *, const char *);
 extern void xpc_wake(struct sg_device *, const char *);
+extern void disk_speed(struct sg_device *);
 extern void gestalt_ask(struct sg_device *, const char *);
 extern void ls_register_list(struct sg_device *);
 extern void ca_test(struct sg_device *, id);        /* catest.c */
@@ -2650,7 +2651,7 @@ restart_commcenter(struct sg_device *d)
 	sg_log(d, t);
 }
 
-static void
+static int
 run_child(struct sg_device *d, char *text)
 {
 	char t[120];
@@ -2673,6 +2674,7 @@ run_child(struct sg_device *d, char *text)
 	}
 	snprintf(t, sizeof(t), "mtldev: run over: spawn %d, status %#x", r, st);
 	sg_log(d, t);
+	return r ? r : st;
 }
 
 /* "sbx": is a program that asks for a BlastDoor profile confined, and an ordinary one not? (sandboxtest.c) */
@@ -2703,9 +2705,11 @@ supervise(int again)
 	static char text[80];
 	(void)sg_open(&d);
 	if (!again) {
-		/* every boot: the wallpaper extensions' registration does not survive one, and SpringBoard aborts without it */
-		static char ls[] = "ls";
-		run_child(&d, ls);
+		/* every boot: SpringBoard aborts without the wallpaper extensions: those unknown are registered; all, if asking failed */
+		static char ls[] = "ls", all[] = "lsf";
+		if (run_child(&d, ls)) {
+			run_child(&d, all);
+		}
 	}
 	sg_log(&d, "mtldev: waiting for " GO);
 	for (;;) {
@@ -2894,6 +2898,11 @@ main(int argc, char **argv)
 		    "DeviceColor DeviceEnclosureColor DeviceCoverGlassColor DeviceHousingColor DeviceBackingColor HWModelStr marketing-name ReleaseType");
 		return 0;
 	}
+	if (gotext[0] == 'd' && gotext[1] == 'i' && gotext[2] == 's' && gotext[3] == 'k') {
+		(void)sg_open(&d);
+		disk_speed(&d);
+		return 0;
+	}
 	if (gotext[0] == 'x' && gotext[1] == 'p' && gotext[2] == 'c' && gotext[3] == ' ') {
 		(void)sg_open(&d);
 		xpc_wake(&d, gotext + 4);
@@ -2927,7 +2936,7 @@ main(int argc, char **argv)
 	}
 	if (gotext[0] == 'l' && gotext[1] == 's') {
 		(void)sg_open(&d);
-		ls_register_posters(&d);
+		ls_register_posters(&d, gotext[2] == 'f' ? 2 : gotext[2] != 'k');     /* "lsf": all; "lsk": only asks */
 		return 0;
 	}
 	int want_tex = gotext[0] == 't' && gotext[1] == 'e' && gotext[2] == 'x';
