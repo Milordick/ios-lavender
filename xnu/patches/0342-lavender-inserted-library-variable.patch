@@ -1,0 +1,63 @@
+lavender: the library variable for programs the device tree names
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5808,6 +5808,23 @@
+ 				added++;
+ 			}
+ 			printf("sweet: %s gets %u stderr log variables\n", base, added);
+ 		}
++		/*
++		 * 0342: launchd takes DYLD_ variables out of its jobs, so the programs in the device tree's /baseband
++		 * "sweet-inserted" (0341) get the one in "sweet-inserted-variable" here.
++		 */
++		{
++			extern int sweet_dt_lists(const char *path, const char *prop, const char *name);
++			extern int sweet_dt_string(const char *path, const char *prop, char *out, uint32_t room);
++			char var[128];
++			if (sweet_dt_lists("IODeviceTree:/baseband", "sweet-inserted", base) &&
++			    sweet_dt_string("IODeviceTree:/baseband", "sweet-inserted-variable", var, sizeof(var)) &&
++			    imgp->ip_argspace >= new_ptr_size + (int)strlen(var) + 1 &&
++			    exec_add_user_string(imgp, CAST_USER_ADDR_T(var), UIO_SYSSPACE, TRUE) == 0) {
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
++				printf("sweet: %s gets %s\n", base, var);
++			}
++		}
+ 	}
+ #endif
+--- a/iokit/Kernel/arm/SweetBaseband.cpp
++++ b/iokit/Kernel/arm/SweetBaseband.cpp
+@@ -27,6 +27,7 @@
+ void proc_selfname(char *buf, int size);
+ void sweet_baseband_publish(void);
+ int sweet_dt_lists(const char *path, const char *prop, const char *name);
++int sweet_dt_string(const char *path, const char *prop, char *out, uint32_t room);
+ }
+ 
+ /* is this name in a device tree property that is a list of strings */
+@@ -52,6 +53,24 @@
+ 	return found;
+ }
+ 
++/* a device tree property that is one string; 0 if there is none or it does not fit */
++int
++sweet_dt_string(const char *path, const char *prop, char *out, uint32_t room)
++{
++	IORegistryEntry *e = IORegistryEntry::fromPath(path);
++	int ok = 0;
++	if (e == NULL) {
++		return 0;
++	}
++	OSData *d = OSDynamicCast(OSData, e->getProperty(prop));
++	if (d != NULL && d->getLength() > 1 && d->getLength() <= room) {
++		memcpy(out, d->getBytesNoCopy(), d->getLength());
++		ok = out[d->getLength() - 1] == 0;
++	}
++	e->release();
++	return ok;
++}
++
+ class SweetBaseband : public IOService {
+ 	OSDeclareDefaultStructors(SweetBaseband);
+ };
