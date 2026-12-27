@@ -134,6 +134,24 @@ static int kernel_send(uint32_t client, const void *m, uint32_t len)
     return e == 0;
 }
 
+/* does the modem have this service? asked anew for one not seen yet, as they come up one after another */
+static int modem_has(uint8_t svc)
+{
+    static uint8_t known[256];
+    if (!known[svc]) {
+        uint32_t list[4 * 128];
+        size_t size = sizeof(list);
+        if (IOConnectCallMethod(conn, 2, NULL, 0, NULL, 0, NULL, NULL, list, &size) == 0) {
+            for (size_t i = 0; i + 4 <= size / 4; i += 4) {
+                if (list[i] < 256) {
+                    known[list[i]] = 1;
+                }
+            }
+        }
+    }
+    return known[svc];
+}
+
 /* QMUX control; the lock is held */
 static void control(int l, uint8_t client, const uint8_t *m, uint32_t len)
 {
@@ -182,6 +200,10 @@ static void control(int l, uint8_t client, const uint8_t *m, uint32_t len)
         int k = 15;
         if (vl < 1) {
             err = 0x11;
+            break;
+        }
+        if (v[0] == 6 && !modem_has(6)) {
+            err = 0x1f;                         /* invalid service type */
             break;
         }
         while (k > 0 && owner[v[0]][k]) {
@@ -267,11 +289,16 @@ static int frame(int l, const uint8_t *q, uint32_t len)
     }
     /* The numbers from 0xe0 on are for each maker's own services. Apple's are not in this modem, and what it has
      * under the same numbers is something else. The same answer for a service it does not have at all. */
-    int sent = svc < 0xe0 && kernel_send((uint32_t)client << 8 | svc, m, len);
+    int sent = svc < 0xe0 && modem_has(svc) && kernel_send((uint32_t)client << 8 | svc, m, len);
     if (!sent) {
         uint8_t r[14] = { 2, m[1], m[2], m[3], m[4], 7, 0, 2, 4, 0, 1, 0, 0x5e, 0 };    /* not supported */
-        if (svc < 0xe0) {
-            say("SweetBaseband: service %#x message %#x could not be sent\n", svc, get16(m + 3));
+        if (get16(m + 3) == 0) {                /* "forget my settings": there are none */
+            r[10] = r[12] = 0;
+        } else if (svc == 6) {
+            /* positioning: locationd resets the whole modem on "not supported", and accepts "no effect" */
+            r[12] = 0x1a;
+        } else if (svc < 0xe0) {
+            say("SweetBaseband: service %#x message %#x: not in this modem\n", svc, get16(m + 3));
         }
         deliver(l, svc, client, r, sizeof(r));
     }
@@ -520,7 +547,7 @@ static void show_values(const char *format, const uint8_t *b, uint32_t size)
         uint64_t v = 0;
         memcpy(&v, b + at + 2, len < 8 ? len : 8);
         if (kind == 2 && len == 8) {
-            n += (size_t)snprintf(out + n, sizeof(out) - n, " [%.60s]", v ? (const char *)v : "(null)");
+            n += (size_t)snprintf(out + n, sizeof(out) - n, " [%.160s]", v ? (const char *)v : "(null)");
         } else if (kind == 0) {
             n += (size_t)snprintf(out + n, sizeof(out) - n, " [%lld]", (long long)v);
         } else {
