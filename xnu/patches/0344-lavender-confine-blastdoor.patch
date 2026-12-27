@@ -1,0 +1,293 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -49,6 +49,7 @@
+ bool sweet_entitlements_string(const void *ent, const char *name, const char *value);
+ void *sweet_entitlements_copy_object(const void *ent, const char *name);
+ unsigned int sweet_entitlements_count(const void *ent);
++bool sweet_entitlements_confined(const void *ent);
+ extern void osobject_release(void *object);
+ 
+ /* boot-arg sweet_amfi_debug=1: log the entitlements attached to each signature. */
+@@ -379,6 +380,124 @@
+ 	return appex ? copyout(home, (user_addr_t)a[2], sizeof(home)) : ENOENT;
+ }
+ 
++/*
++ * 0344: a real sandbox for a few programs. Messages' and IDS' "BlastDoor" services take apart what strangers
++ * send, and stop at once when they are not confined ("BlastDoor cannot run unsandboxed"). A program whose
++ * signature asks for a profile the device tree lists (/sweet-sandbox, "confined-profiles") may not write, make
++ * or change files, open sockets, start programs or open drivers. Only such a program is told that it is
++ * sandboxed. It is less than Apple's profile: reading files and talking to services stay open to it.
++ */
++static bool
++sweet_confined(struct proc *p)
++{
++	void *ent = p != NULL ? sweet_proc_entitlements(p) : NULL;
++	return ent != NULL && sweet_entitlements_confined(ent);
++}
++
++static int
++sweet_confine(const char *what)
++{
++	static uint32_t told;
++	if (!sweet_confined(current_proc())) {
++		return 0;
++	}
++	if (told < 64) {
++		char name[32];
++		told++;
++		proc_selfname(name, sizeof(name));
++		printf("SWEET Sandbox: %s is confined: %s denied\n", name, what);
++	}
++	return EPERM;
++}
++
++static int
++sweet_confine_write(vnode_t vp)
++{
++	return vp != NULLVP && vnode_vtype(vp) == VCHR ? 0 : sweet_confine("writing a file");         /* /dev/null */
++}
++
++/*
++ * "Is this process sandboxed / may it do this?": { u64 *denied, pid, operation or 0, filter... }. The caller has
++ * set *denied to 0.
++ */
++static int
++sweet_sandbox_check(user_addr_t arg)
++{
++	static const char *const never[] = { "file-write", "network", "process-exec", "process-fork", "iokit-open" };
++	uint64_t a[3], yes = 1;
++	char op[32];
++	size_t got = 0;
++	int e = copyin(arg, a, sizeof(a));
++	if (e != 0 || a[0] == 0) {
++		return 0;
++	}
++	proc_t t = proc_find((int)a[1]);
++	bool confined = sweet_confined(t);
++	if (t != PROC_NULL) {
++		proc_rele(t);
++	}
++	if (!confined) {
++		return 0;
++	}
++	if (a[2] != 0) {
++		bool hit = false;
++		e = copyinstr((user_addr_t)a[2], op, sizeof(op), &got);
++		op[sizeof(op) - 1] = 0;
++		for (unsigned int i = 0; (e == 0 || e == ENAMETOOLONG) && i < sizeof(never) / sizeof(never[0]); i++) {
++			hit = hit || strncmp(op, never[i], strlen(never[i])) == 0;
++		}
++		if (!hit) {
++			return 0;
++		}
++	}
++	return copyout(&yes, (user_addr_t)a[0], sizeof(yes));
++}
++
++static int
++sweet_sandbox_socket(kauth_cred_t cred __unused, int domain __unused, int type __unused, int protocol __unused)
++{
++	return sweet_confine("a socket");
++}
++static int
++sweet_sandbox_fork(kauth_cred_t cred __unused, struct proc *p __unused)
++{
++	return sweet_confine("a new process");
++}
++static int
++sweet_sandbox_exec(kauth_cred_t cred __unused, struct vnode *vp __unused, struct vnode *svp __unused,
++    struct label *l __unused, struct label *sl __unused, struct label *el __unused, struct componentname *cnp __unused,
++    u_int *csflags __unused, void *attr __unused, size_t len __unused)
++{
++	return sweet_confine("starting a program");
++}
++static int
++sweet_sandbox_iokit(kauth_cred_t cred __unused, io_object_t client __unused, unsigned int type __unused)
++{
++	return sweet_confine("a driver");
++}
++static int
++sweet_sandbox_setxattr(kauth_cred_t cred __unused, struct vnode *vp, struct label *l __unused,
++    const char *name __unused, struct uio *uio __unused)
++{
++	return sweet_confine_write(vp);
++}
++static int
++sweet_sandbox_delxattr(kauth_cred_t cred __unused, struct vnode *vp, struct label *l __unused, const char *name __unused)
++{
++	return sweet_confine_write(vp);
++}
++static int
++sweet_sandbox_setmode(kauth_cred_t cred __unused, struct vnode *vp, struct label *l __unused, mode_t mode __unused)
++{
++	return sweet_confine_write(vp);
++}
++static int
++sweet_sandbox_setowner(kauth_cred_t cred __unused, struct vnode *vp, struct label *l __unused, uid_t u __unused,
++    gid_t g __unused)
++{
++	return sweet_confine_write(vp);
++}
++
+ static int
+ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+@@ -389,6 +508,8 @@
+ 		printf("SWEET Sandbox: %s op %d\n", name, call);
+ 	}
+ 	switch (call) {
++	case 2:         /* sandbox_check (0344) */
++		return sweet_sandbox_check(arg);
+ 	case 4:         /* container path (audit token / pid) */
+ 		return sweet_sandbox_container(p, arg);
+ 	case 0x43:      /* container expected */
+@@ -506,18 +627,30 @@
+ static int
+ sweet_sandbox_open(kauth_cred_t cred __unused, struct vnode *vp, struct label *label __unused, int acc_mode)
+ {
++	int c = (acc_mode & (FWRITE | O_APPEND | O_TRUNC)) ? sweet_confine_write(vp) : 0;
++	if (c) {
++		return c;
++	}
+ 	return (acc_mode & (FWRITE | O_APPEND | O_TRUNC)) ? sweet_shader_check(vp) : 0;
+ }
+ static int
+ sweet_sandbox_create(kauth_cred_t cred __unused, struct vnode *dvp, struct label *dlabel __unused,
+     struct componentname *cnp __unused, struct vnode_attr *vap __unused)
+ {
++	int c = sweet_confine_write(dvp);
++	if (c) {
++		return c;
++	}
+ 	return sweet_shader_check(dvp);
+ }
+ static int
+ sweet_sandbox_unlink(kauth_cred_t cred __unused, struct vnode *dvp, struct label *dlabel __unused,
+     struct vnode *vp __unused, struct label *label __unused, struct componentname *cnp __unused)
+ {
++	int c = sweet_confine_write(dvp);
++	if (c) {
++		return c;
++	}
+ 	return sweet_shader_check(dvp);
+ }
+ static int
+@@ -526,6 +659,10 @@
+     struct vnode *tdvp, struct label *tdlabel __unused, struct vnode *tvp __unused, struct label *tlabel __unused,
+     struct componentname *tcnp __unused)
+ {
++	int c = sweet_confine_write(dvp);
++	if (c) {
++		return c;
++	}
+ 	int e = sweet_shader_check(dvp);
+ 	e = e ? e : sweet_shader_check(vp);
+ 	return e ? e : sweet_shader_check(tdvp);
+@@ -534,12 +671,20 @@
+ sweet_sandbox_truncate(kauth_cred_t active_cred __unused, kauth_cred_t file_cred __unused, struct vnode *vp,
+     struct label *label __unused)
+ {
++	int c = sweet_confine_write(vp);
++	if (c) {
++		return c;
++	}
+ 	return sweet_shader_check(vp);
+ }
+ static int
+ sweet_sandbox_link(kauth_cred_t cred __unused, struct vnode *dvp, struct label *dlabel __unused, struct vnode *vp,
+     struct label *label __unused, struct componentname *cnp __unused)
+ {
++	int c = sweet_confine_write(dvp);
++	if (c) {
++		return c;
++	}
+ 	int e = sweet_shader_check(dvp);
+ 	return e ? e : sweet_shader_check(vp);
+ }
+@@ -547,12 +692,20 @@
+ sweet_sandbox_clone(kauth_cred_t cred __unused, struct vnode *dvp, struct label *dlabel __unused,
+     struct vnode *vp __unused, struct label *label __unused, struct componentname *cnp __unused)
+ {
++	int c = sweet_confine_write(dvp);
++	if (c) {
++		return c;
++	}
+ 	return sweet_shader_check(dvp);
+ }
+ static int
+ sweet_sandbox_exchangedata(kauth_cred_t cred __unused, struct vnode *v1, struct label *vl1 __unused,
+     struct vnode *v2, struct label *vl2 __unused)
+ {
++	int c = sweet_confine_write(v1);
++	if (c) {
++		return c;
++	}
+ 	int e = sweet_shader_check(v1);
+ 	return e ? e : sweet_shader_check(v2);
+ }
+@@ -568,6 +721,14 @@
+ 	.mpo_vnode_check_link = sweet_sandbox_link,
+ 	.mpo_vnode_check_clone = sweet_sandbox_clone,
+ 	.mpo_vnode_check_exchangedata = sweet_sandbox_exchangedata,
++	.mpo_vnode_check_setextattr = sweet_sandbox_setxattr,
++	.mpo_vnode_check_deleteextattr = sweet_sandbox_delxattr,
++	.mpo_vnode_check_setmode = sweet_sandbox_setmode,
++	.mpo_vnode_check_setowner = sweet_sandbox_setowner,
++	.mpo_vnode_check_exec = sweet_sandbox_exec,
++	.mpo_proc_check_fork = sweet_sandbox_fork,
++	.mpo_socket_check_create = sweet_sandbox_socket,
++	.mpo_iokit_check_open = sweet_sandbox_iokit,
+ };
+ 
+ static struct mac_policy_conf sweet_sandbox_mac_conf = {
+diff --git a/iokit/Kernel/arm/SweetEntitlements.cpp b/iokit/Kernel/arm/SweetEntitlements.cpp
+--- a/iokit/Kernel/arm/SweetEntitlements.cpp
++++ b/iokit/Kernel/arm/SweetEntitlements.cpp
+@@ -26,6 +26,7 @@
+ 	OSDictionary *dict;
+ 	CS_GenericBlob *xml;            /* the signature's blob, header included */
+ 	size_t xml_len;
++	bool confined;                  /* 0344 */
+ 
+ 	bool init(void) APPLE_KEXT_OVERRIDE;
+ 	void free(void) APPLE_KEXT_OVERRIDE;
+@@ -57,6 +58,29 @@
+ }
+ 
+ extern "C" {
++int sweet_dt_lists(const char *path, const char *prop, const char *name);       /* SweetBaseband.cpp (0341) */
++
++/* 0344: does the signature ask for one of the profiles the device tree lists for confinement? */
++static bool
++sweet_ent_confined(OSDictionary *dict)
++{
++	OSArray *a = OSDynamicCast(OSArray, dict->getObject("seatbelt-profiles"));
++	for (unsigned int i = 0; a != NULL && i < a->getCount(); i++) {
++		OSString *s = OSDynamicCast(OSString, a->getObject(i));
++		if (s != NULL && sweet_dt_lists("IODeviceTree:/sweet-sandbox", "confined-profiles", s->getCStringNoCopy())) {
++			return true;
++		}
++	}
++	return false;
++}
++
++bool
++sweet_entitlements_confined(const void *obj)
++{
++	SweetEntitlements *ent = sweet_ent(obj);
++	return ent != NULL && ent->confined;
++}
++
+ /* Parsed entitlements for one XML blob (header included), or NULL. Retained. */
+ void *
+ sweet_entitlements_create(const CS_GenericBlob *blob, size_t blob_len)
+@@ -98,6 +122,7 @@
+ 	ent->dict = dict;
+ 	ent->xml = xml;
+ 	ent->xml_len = blob_len;
++	ent->confined = sweet_ent_confined(dict);
+ 	return ent;
+ }
+ 
