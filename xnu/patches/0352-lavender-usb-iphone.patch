@@ -762,12 +762,13 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  		return;
  	}
  	if (ep == EP_INT && type == 1) {
-@@ -1017,11 +1633,58 @@
+@@ -1017,11 +1633,59 @@
  	}
  }
  
 +/* 0352: off the bus for a second, and back as the other device */
 +static bool ud_hw_start(void);
++extern boolean_t PEGetModelName(char *name, int maxLength);     /* IOPlatformExpert.cpp */
 +static void
 +ud_switch(void)
 +{
@@ -821,7 +822,17 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  		uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
  		if (count) {
  			ud_sync(UD_EVT, UD_EVT_SIZE);
-@@ -5499,6 +6162,19 @@
+@@ -5278,6 +5942,9 @@
+ 			vc_vol = (unsigned)(c[10] - '0');
+ 		}
+ 		snprintf(out, n, "step %u of %u; the ADSP has %u, its answer 0x%x", vc_vol, vt.steps, vc_vol_set, vc_vol_status);
++	} else if (strcmp(c, "diag clear") == 0) {      /* 0352: room for the ADSP's messages from here on */
++		dg_len = 0;
++		snprintf(out, n, "ok");
+ 	} else if (strcmp(c, "call table") == 0) {      /* 0351: read the file again */
+ 		vt_load(out, n);
+ 	} else if (strncmp(c, "call raw", 8) == 0) {    /* 0351: "call raw SERVICE OPCODE BYTES" (hex) while a call's sound is on */
+@@ -5499,6 +6166,19 @@
  	kfree_data(b, CHUNK);
  	vt_load(out, sizeof(out));                      /* 0351 */
  	printf("SWEET CALL: %s\n", out);
@@ -841,7 +852,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  	if (why == NULL && (adsp.state != 1 || adsp.bytes != total)) {
  		why = "incomplete";
  	}
-@@ -5604,12 +6280,15 @@
+@@ -5604,12 +6284,15 @@
  		} else if (memcmp(buf, "SCMD", 4) == 0) {
  			buf[got] = 0;
  			memcpy(reply, "SCMA", 4);
@@ -859,7 +870,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  				printf("SWEET ADSP: %s -> %s\n", (const char *)buf + 4, reply + 4);
  			}
  			rlen = 4 + strlen(reply + 4);
-@@ -5720,28 +6399,9 @@
+@@ -5720,28 +6403,9 @@
  	}
  }
  
@@ -891,7 +902,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  	/* Device controller soft reset (PHY and global setup stay as ABL left them). */
  	dwc_wr(DCTL, DCTL_CSFTRST);
  	int i;
-@@ -5751,9 +6411,13 @@
+@@ -5751,9 +6415,13 @@
  	printf("SWEET USB: soft reset %s after %d ms, GCTL 0x%08x DCFG 0x%08x\n",
  	    (dwc_rd(DCTL) & DCTL_CSFTRST) ? "STUCK" : "done", i, dwc_rd(GCTL), dwc_rd(DCFG));
  	if (dwc_rd(DCTL) & DCTL_CSFTRST) {
@@ -908,7 +919,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  	dwc_wr(GEVNTADRLO, (uint32_t)(ud.dma_pa + UD_EVT));
  	dwc_wr(GEVNTADRHI, (uint32_t)((ud.dma_pa + UD_EVT) >> 32));
  	dwc_wr(GEVNTSIZ, (1u << 31) | UD_EVT_SIZE);     /* interrupt masked: polled */
-@@ -5773,7 +6437,7 @@
+@@ -5773,7 +6441,7 @@
  	    ud_epcmd(1, DEPCMD_SETEPCONFIG, (0u << 1) | (512u << 3), (1u << 8) | (1u << 10) | (1u << 25), 0) ||
  	    ud_epcmd(1, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) {
  		printf("SWEET USB: endpoint 0 setup failed\n");
@@ -917,7 +928,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  	}
  	dwc_wr(DALEPENA, 0x3);
  	ud_start_setup();
-@@ -5795,6 +6459,34 @@
+@@ -5795,6 +6463,34 @@
  		delay(1000);
  	}
  	printf("SWEET USB: running (DSTS 0x%08x after %d ms), DMA at 0x%llx\n", dwc_rd(DSTS), i, ud.dma_pa);
@@ -952,7 +963,7 @@ diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
  	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	}
-@@ -5803,6 +6495,12 @@
+@@ -5803,6 +6499,12 @@
  	if (kernel_thread_start(adsp_card_thread, NULL, &thread) == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	}
