@@ -1,0 +1,276 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2530,12 +2530,19 @@
+ 	volatile uint32_t want;
+ 	uint32_t step, status, version, ports[3];       /* the sessions' handles: MVM, CVS, CVP */
+ 	bool rsp, failed, asked, attached, started;
++	bool spk;                                       /* 0346: this one goes to the speaker */
++	volatile uint32_t mute, cancel;                 /* 0346: the microphone is off; the ADSP's echo canceller */
++	uint32_t muted;
+ 	uint64_t until;
+ 	char name[20];
+ } vc;
+ #define VC_CMD          3300u                   /* tokens of the commands: + step */
+ #define VC_RUN          13u
+ #define vc_need()       (vc.step != 0 || (vc.want && !vc.failed))
++/* 0346: which path a call holds, or is waiting for */
++#define vc_spk()        (vc.step != 0 ? vc.spk : vc.want && !vc.failed && snd_route == 0)
++#define vc_ear()        (vc.step != 0 ? !vc.spk : vc.want && !vc.failed && snd_route != 0)
++#define VC_AMP          0u                      /* the amplifier's level in calls: the lowest, no protection runs on this sound */
+ static void vc_answer(const uint8_t *d, uint32_t token, uint32_t status);
+ 
+ static void
+@@ -2746,7 +2753,7 @@
+ static void
+ amp_apply_level(void)
+ {
+-	unsigned l = amp_level;
++	unsigned l = vc_spk() ? VC_AMP : amp_level;
+ 	int e = amp_write(0x36, amp_levels[l][0]);
+ 	e |= amp_write(0x3b, amp_levels[l][1]);
+ 	amp_level_set = l;
+@@ -3244,7 +3251,7 @@
+ static unsigned
+ sa_ms(unsigned t)
+ {
+-	if (vc_need() && vc.step != VC_RUN) {
++	if (vc_need() && (vc.step != VC_RUN || !vc.want)) {
+ 		return 2;
+ 	}
+ 	if (ear_step != 0 && ear_step != EAR_HOLD) {
+@@ -3406,7 +3413,7 @@
+ 	default:
+ 		sa.step = 0;
+ 		sa.ear = false;
+-		ear_hold = vc_need();
++		ear_hold = vc_ear();
+ 		break;
+ 	}
+ }
+@@ -3436,12 +3443,12 @@
+ 		                            "open device", "route", "format", "run", "play", "close stream", "close device",
+ 		                            "port stop", "clock off" };
+ 	if (sa.step == 0) {
+-		if (ear_step == EAR_HOLD && !vc_need() && (!sa.want || sa.fails >= 3 || snd_route == 0 || ear_hp != (snd_route == 2))) {
++		if (ear_step == EAR_HOLD && (!vc_ear() || (vc.step == 0 && ear_hp != (snd_route == 2))) && (!sa.want || sa.fails >= 3 || snd_route == 0 || ear_hp != (snd_route == 2))) {
+ 			ear_hold = false;               /* 0330: on, but nobody needs it any more */
+ 			sa.ear_asked = false;
+ 			return;
+ 		}
+-		if (!sa.want || !afe_go || sa.va == 0 || sa.fails >= 3) {
++		if (!(sa.want || vc_spk()) || !afe_go || sa.va == 0 || sa.fails >= 3) {
+ 			return;
+ 		}
+ 		if (!sa_setup()) {
+@@ -3473,14 +3480,14 @@
+ 	}
+ 	if (sa.step == SA_PLAY) {
+ 		sa_pump();
+-		if (!sa.ear && amp_level != amp_level_set) {
++		if (!sa.ear && (vc_spk() ? VC_AMP : amp_level) != amp_level_set) {
+ 			amp_apply_level();
+ 		}
+-		if (sa.ear != (snd_route != 0) || (sa.ear && ear_hp != (snd_route == 2))) {       /* 0330: the other output: build it all again */
++		if ((sa.ear != (snd_route != 0) || (sa.ear && ear_hp != (snd_route == 2))) && (sa.ear || vc.step == 0 || !vc.spk)) {       /* 0330: the other output: build it all again */
+ 			sa_go(11);
+ 			return;
+ 		}
+-		if (sa.want) {
++		if (sa.want || vc_spk()) {              /* 0346: a call on the speaker keeps it on, with or without a program's sound */
+ 			sa.idle = 0;
+ 			return;
+ 		}
+@@ -4386,6 +4393,9 @@
+ vc_answer(const uint8_t *d, uint32_t token, uint32_t status)
+ {
+ 	uint16_t from;
++	if (token == VC_CMD + 50 && status != 0) {
++		printf("SWEET CALL: mute: status 0x%x\n", status);
++	}
+ 	if (vc.step == 0 || token != VC_CMD + vc.step) {
+ 		return;
+ 	}
+@@ -4404,11 +4414,14 @@
+ }
+ 
+ static void
+-vc_media(uint32_t param, uint32_t port)                 /* mono, 16 bits, 48 kHz, front centre */
+-{
+-	uint32_t m[12] = { 0, 0, 0, 32, 0x0001316E, param, 20, port, 1 | (16u << 16), 48000, 3, 0 };
++vc_media(uint32_t param, uint32_t port, uint32_t ch)    /* 16 bits, 48 kHz; front centre, or left and right */
++{
++	uint32_t m[12] = { 0, 0, 0, 32, 0x0001316E, param, 20, port, ch | (16u << 16), 48000, ch == 2 ? 0x0201 : 3, 0 };
+ 	vc_send(11, 0x0001133Du, m, sizeof(m));
+ }
++
++#define VC_RX           (vc.spk ? AFE_PORT_PRI_MI2S_RX : EAR_PORT)
++#define VC_RXCH         (vc.spk || ear_hp ? 2 : 1)
+ 
+ static void
+ vc_go(uint32_t step)
+@@ -4435,12 +4448,12 @@
+ 	}
+ 	case 5: {
+ 		struct { uint16_t dir, tx; uint32_t tx_top; uint16_t rx; uint32_t rx_top, profile, mode; uint16_t ec; char name[20]; }
+-		__attribute__((packed)) m = { 2, MIC_PORT, 0x00010F70, EAR_PORT, 0x00010F70, 0x0001135E, 0x00010F7C, 0xffff, { 0 } };
++		__attribute__((packed)) m = { 2, MIC_PORT, vc.cancel ? 0x00010F71 : 0x00010F70, (uint16_t)VC_RX, 0x00010F70, 0x0001135E, 0x00010F7C, 0xffff, { 0 } };
+ 		vc_send(11, vc.version >= 22 ? 0x00013169u : 0x000112BFu, &m, sizeof(m));
+ 		break;
+ 	}
+ 	case 6: {
+-		uint16_t m[2] = { 1, 1 };
++		uint16_t m[2] = { 1, VC_RXCH };
+ 		if (vc.version >= 22) {
+ 			vc_send(11, 0x00013199u, m, sizeof(m));
+ 		} else {
+@@ -4451,7 +4464,7 @@
+ 	case 7:
+ 	case 8:
+ 		if (vc.version >= 23) {
+-			vc_media(step == 7 ? 0x00013254 : 0x00013253, step == 7 ? EAR_PORT : MIC_PORT);
++			vc_media(step == 7 ? 0x00013254 : 0x00013253, step == 7 ? VC_RX : MIC_PORT, step == 7 ? VC_RXCH : 1);
+ 		} else {
+ 			vc.rsp = true;
+ 		}
+@@ -4505,6 +4518,34 @@
+ 		vc.asked = false;
+ 		break;
+ 	}
++}
++
++/* 0346: from the phone service: bit 0 a call is talking, bit 1 its microphone is off; the modem's name for its voice */
++int sweet_call_sound(uint32_t flags, const char *name);
++int
++sweet_call_sound(uint32_t flags, const char *name)
++{
++	if ((flags & ~3u) != 0 || ((flags & 1) && (name[0] == 0 || strnlen(name, sizeof(vc.name)) >= sizeof(vc.name)))) {
++		return EINVAL;
++	}
++	vc.mute = (flags >> 1) & 1;
++	if ((flags & 1) && !vc.want) {
++		if (vc.step != 0) {
++			return EBUSY;                           /* the last one is still being put away */
++		}
++		bzero(vc.name, sizeof(vc.name));
++		strlcpy(vc.name, name, sizeof(vc.name));
++		vc.failed = vc.asked = false;
++		mic.fails = 0;
++		sa.fails = 0;
++		__asm__ volatile ("dmb ish" ::: "memory");
++	}
++	if (vc.want != (flags & 1)) {
++		printf("SWEET CALL: the phone service: %s\n", flags & 1 ? "a call is talking" : "no call");
++	}
++	vc.want = flags & 1;
++	thread_wakeup((event_t)&ud.sleep_chan);
++	return 0;
+ }
+ 
+ static void
+@@ -4525,7 +4566,17 @@
+ 		if (vc.failed || !afe_go) {
+ 			return;
+ 		}
+-		if (ear_step == 0 && mic_steady()) {
++		if (mic.fails != 0 || (snd_route == 0 && sa.fails >= 3)) {
++			printf("SWEET CALL: the %s's path did not come up\n", mic.fails != 0 ? "microphone" : "speaker");
++			vc.failed = true;
++			return;
++		}
++		/* 0346: the speaker: sa_tick() switches it on for us */
++		bool ear = ear_step == EAR_HOLD && ear_hold && ear_hp == (snd_route == 2);
++		if (snd_route != 0 && !ear) {
++			if (sa.step != 0 || ear_step != 0 || !mic_steady()) {
++				return;                         /* something is on its way up or down */
++			}
+ 			if (vc.asked || !sa_setup()) {
+ 				printf("SWEET CALL: the earpiece's path did not come up\n");
+ 				vc.failed = true;
+@@ -4535,25 +4586,26 @@
+ 			ear_hold = true;
+ 			ear_good = true;
+ 			ear_hp = snd_route == 2;
+-			mic.fails = 0;
+ 			ear_go(1);
+ 			return;
+ 		}
+-		if (mic.fails != 0) {
+-			printf("SWEET CALL: the microphone's path did not come up\n");
+-			vc.failed = true;
+-			return;
+-		}
+-		if (ear_step == EAR_HOLD && mic.step == MIC_REC) {
+-			vc.attached = vc.started = false;
++		if (mic.step == MIC_REC && (snd_route != 0 || (sa.step == SA_PLAY && !sa.ear))) {
++			vc.spk = snd_route == 0;
++			vc.asked = vc.attached = vc.started = false;
++			vc.muted = 0;
+ 			vc.ports[0] = vc.ports[1] = vc.ports[2] = 0;
+ 			vc_go(1);
+ 		}
+ 		return;
+ 	}
+ 	if (s == VC_RUN) {
+-		if (!vc.want) {
+-			vc_go(14);
++		if (!vc.want || vc.spk != (snd_route == 0) || (!vc.spk && ear_hp != (snd_route == 2))) {
++			vc_go(14);                              /* over, or iOS wants the other output: from the start again */
++		} else if (vc.mute != vc.muted) {
++			uint16_t m[3] = { 0, vc.mute != 0, 20 };        /* the microphone's direction, 20 ms */
++			vc.muted = vc.mute;
++			printf("SWEET CALL: microphone %s\n", vc.muted ? "off" : "on");
++			snd_cmd(10, 0x0001138Bu, 0, (uint16_t)vc.ports[1], VC_CMD + 50, m, sizeof(m));
+ 		}
+ 		return;
+ 	}
+@@ -5070,12 +5122,19 @@
+ 			vc.want = 1;
+ 			snprintf(out, n, "ok");
+ 		}
++	} else if (strcmp(c, "call mute") == 0 || strcmp(c, "call unmute") == 0) {      /* 0346 */
++		vc.mute = c[5] == 'm';
++		snprintf(out, n, "ok");
++	} else if (strcmp(c, "call echo 0") == 0 || strcmp(c, "call echo 1") == 0) {    /* for the next call */
++		vc.cancel = c[10] == '1';
++		snprintf(out, n, "ok");
+ 	} else if (strcmp(c, "call off") == 0) {
+ 		vc.want = 0;
+ 		snprintf(out, n, "ok");
+ 	} else if (strcmp(c, "call") == 0) {
+-		snprintf(out, n, "call sound: %s (step %u%s), earpiece %u, microphone %u", vc.step == VC_RUN ? "on" : vc.want ? "asked for" : "off",
+-		    vc.step, vc.failed ? ", failed" : "", ear_step, mic.step);
++		snprintf(out, n, "call sound: %s (step %u%s), %s, microphone %s, earpiece %u, speaker %u, recording %u", vc.step == VC_RUN ? "on" : vc.want ? "asked for" : "off",
++		    vc.step, vc.failed ? ", failed" : "", snd_route == 0 ? "speaker" : snd_route == 1 ? "earpiece" : "headphones",
++		    vc.mute ? "off" : "on", ear_step, sa.step, mic.step);
+ 	} else if (strcmp(c, "jack") == 0) {            /* 0335 */
+ 		snprintf(out, n, "headphone jack: %s", jack_in ? "plugged in" : "empty");
+ 	} else if (strncmp(c, "hpvol ", 6) == 0 && c[6] >= '0' && c[6] <= '6' && c[7] >= '0' && c[7] <= '9' && c[8] == 0) {
+diff --git a/iokit/Kernel/arm/SweetBaseband.cpp b/iokit/Kernel/arm/SweetBaseband.cpp
+--- a/iokit/Kernel/arm/SweetBaseband.cpp
++++ b/iokit/Kernel/arm/SweetBaseband.cpp
+@@ -71,6 +71,8 @@
+ 	return ok;
+ }
+ 
++extern "C" int sweet_call_sound(uint32_t flags, const char *name);        /* 0346: bsd/dev/sweet_usb.c */
++
+ class SweetBaseband : public IOService {
+ 	OSDeclareDefaultStructors(SweetBaseband);
+ };
+@@ -144,6 +146,15 @@
+ 		args->structureOutputSize = 16 * sweet_qmi_services((uint32_t *)args->structureOutput, args->structureOutputSize / 16);
+ 		return kIOReturnSuccess;
+ 	}
++	case 3: {                                       /* 0346: a call's sound: flags, the session's name */
++		char name[20];
++		if (args->scalarInputCount != 1 || args->structureInput == NULL || args->structureInputSize != sizeof(name)) {
++			return kIOReturnBadArgument;
++		}
++		memcpy(name, args->structureInput, sizeof(name));
++		int e = sweet_call_sound((uint32_t)args->scalarInput[0], name);
++		return e == 0 ? kIOReturnSuccess : e == EBUSY ? kIOReturnBusy : kIOReturnBadArgument;
++	}
+ 	default:
+ 		return kIOReturnUnsupported;
+ 	}
