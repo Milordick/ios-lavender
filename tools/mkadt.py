@@ -115,11 +115,12 @@ def baseband_node():
 
 
 def memory_share_node():
-    """Memory lent to the modem (kernel 0368): client 0 = GPS, 2 MB as in the phone's own device tree; the place is unused RAM."""
+    """Memory lent to the modem (kernel 0368), sizes as in the phone's own device tree (qcom,memshare): client 0 = GPS, 2 MB;
+    client 1, which asks at every start, 15 MB. The place is unused RAM."""
     return node('memory-share', [
         ('AAPL,phandle', u32(0x4d530100)),
-        ('client-ids', u32(0)),
-        ('reg', u64(0x97000000, 0x200000)),
+        ('client-ids', u32(0, 1)),
+        ('reg', u64(0x97000000, 0x200000, 0x97200000, 0xf00000)),
     ])
 
 
@@ -350,7 +351,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), bluetooth_node()] if lavender else [] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), bluetooth_node()] if lavender else [] if qemu else [ufs]))
 
 
 if __name__ == '__main__':
