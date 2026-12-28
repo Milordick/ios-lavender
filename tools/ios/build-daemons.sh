@@ -13,3 +13,6 @@ clang -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -Wall -Wextra -fuse-ld=ll
 # in SpringBoard: the flashlight button
 clang -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -Wall -Wextra -fuse-ld=lld -Wl,-adhoc_codesign -dynamiclib \
     -install_name /private/var/sweet-flashlight.dylib -o "$1/flashlight.dylib" "$D/flashlight.c" -lobjc -framework CoreFoundation -framework IOKit
+# in bluetoothd: turning off a serial port's chip
+clang -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -Wall -Wextra -fuse-ld=lld -Wl,-adhoc_codesign -dynamiclib \
+    -install_name /private/var/sweet-bluefix.dylib -o "$1/bluefix.dylib" "$D/bluefix.c"

@@ -56,6 +56,9 @@ static bool
 set(id self, float to)
 {
 	to = to > 1 ? 1 : to > 0 ? to : 0;
+	if (to == level) {
+		return true;            /* the slider repeats itself while a finger is on it */
+	}
 	tell(self, "willChangeValueForKey:");
 	pthread_mutex_lock(&lock);
 	bool ok = torch(to);
