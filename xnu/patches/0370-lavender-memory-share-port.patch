@@ -1,0 +1,12 @@
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -1147,7 +1147,7 @@
+  * Here: the same three servers, every message taken (RESUME_TX on confirm_rx) and its
+  * DIAG_CTRL cmd code logged, nothing sent back.
+  */
+-#define PORT_MEMSH          0x4004
++#define PORT_MEMSH          0x4008              /* 0370: 0x4004 is PORT_WLFWC */
+ #define PORT_DIAG_CNTL      0x4010
+ #define PORT_DIAG_DATA      0x4011
+ #define PORT_DIAG_DCI       0x4012
