@@ -1,0 +1,119 @@
+diff --git a/bsd/dev/sweet_bt.c b/bsd/dev/sweet_bt.c
+--- a/bsd/dev/sweet_bt.c
++++ b/bsd/dev/sweet_bt.c
+@@ -62,7 +62,7 @@
+ 
+ static struct {
+ 	bool dt, on, raw, irq, op_done, flow;
+-	uint32_t uart[2], spi, gicd_pa, gcc[5], pins[16], npins, speeds[40], nspeeds, rpm[32], nrpm;
++	uint32_t uart[2], spi, gicd_pa, gcc[5], pins[16], npins, speeds[40], nspeeds, rpm[32], nrpm, forgive[8], nforgive, debug_handle;
+ 	volatile uint32_t *u, *gcc_va, *gicd;
+ 	lck_grp_t *grp;
+ 	lck_mtx_t *mtx;
+@@ -89,7 +89,7 @@
+ 	uint32_t tries;
+ 	uint64_t wake_at, idle_at;
+ 	volatile uint32_t kick;                         /* something new for the thread */
+-	uint32_t n_irq, n_in, n_out, n_bad, n_drop, n_over, n_vendor, n_wake;
++	uint32_t n_irq, n_in, n_out, n_bad, n_drop, n_over, n_vendor, n_wake, n_refused, n_debug;
+ } bt;
+ #define K_RAW   0u
+ #define K_HCI   1u
+@@ -104,6 +104,15 @@
+ 	uint64_t t;
+ 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &t);
+ 	return t;
++}
++
++/* 0364: the only one with an interrupt so far: nobody's are switched off */
++static void
++bt_only_spi(uint32_t intid)
++{
++	if (!sweet_bt_spi(intid) && bt.gicd != NULL && intid < 1020) {
++		bt.gicd[(0x180 + 4 * (intid / 32)) / 4] = 1u << (intid % 32);
++	}
+ }
+ 
+ /* from the interrupt: the thread does the work and switches it on again */
+@@ -245,7 +254,10 @@
+ 	bt_flow(0);
+ 	int e = bt_speed(115200);
+ 	printf("SWEET BT: port on: branch 0x%x, status 0x%x (%d)\n", *branch, R(U_SR), e);
+-	if (e == 0 && !bt.irq && sweet_spi_handler != NULL) {
++	if (e == 0 && !bt.irq) {
++		if (sweet_spi_handler == NULL) {
++			sweet_spi_handler = bt_only_spi;
++		}
+ 		uint32_t id = bt.spi + 32, w = id / 32, b = 1u << (id % 32);
+ 		bt.gicd[(0x80 + 4 * w) / 4] |= b;
+ 		((volatile uint8_t *)bt.gicd)[0x400 + id] = 0xa0;
+@@ -341,6 +353,32 @@
+ 	bt.n_drop++;
+ }
+ 
++/* a refused command: named, and forgiven if the device tree says that the stack takes it too hard */
++static void
++bt_look(uint32_t n)
++{
++	uint8_t *p = bt.rx, *st = NULL;
++	uint32_t op = 0;
++	if (p[0] == 4 && p[1] == 0x0e && n >= 7) {
++		st = &p[6];
++		op = p[4] | p[5] << 8;
++	} else if (p[0] == 4 && p[1] == 0x0f && n >= 7) {
++		st = &p[3];
++		op = p[5] | p[6] << 8;
++	}
++	if (st == NULL || *st == 0) {
++		return;
++	}
++	if (bt.n_refused++ < 100) {
++		printf("SWEET BT: command %04x: status 0x%02x\n", op, *st);
++	}
++	for (uint32_t i = 0; i < bt.nforgive; i++) {
++		if (bt.forgive[i] == op) {
++			*st = 0;
++		}
++	}
++}
++
+ static void
+ bt_byte(uint8_t c)
+ {
+@@ -367,7 +405,12 @@
+ 		bt.rxn = 0;
+ 	} else if (z != 0 && bt.rxn >= z) {
+ 		bt.n_in++;
+-		bt_up(bt.unit_hci, bt.rx, z);
++		if (bt.rx[0] == 2 && ((bt.rx[1] | bt.rx[2] << 8) & 0xfffu) == bt.debug_handle) {
++			bt.n_debug++;                   /* the firmware's own diary */
++		} else {
++			bt_look(z);
++			bt_up(bt.unit_hci, bt.rx, z);
++		}
+ 		bt.rxn = 0;
+ 	}
+ }
+@@ -784,6 +827,10 @@
+ 	    d = bt_words(e, "clock-regs", bt.gcc, 5);
+ 	bt.npins = bt_words(e, "pins", bt.pins, 16);
+ 	bt.nspeeds = bt_words(e, "uart-speeds", bt.speeds, 40);
++	bt.nforgive = bt_words(e, "forgive-commands", bt.forgive, 8);
++	if (bt_words(e, "debug-handle", &bt.debug_handle, 1) == 0) {
++		bt.debug_handle = ~0u;
++	}
+ 	bt.nrpm = bt_words(e, "rpm-requests", bt.rpm, 32);
+ 	if (a != 2 || b != 1 || c != 1 || d != 5 || bt.nspeeds < 5) {
+ 		printf("SWEET BT: the device tree node lacks something (%u %u %u %u %u)\n", a, b, c, d, bt.nspeeds);
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1130,7 +1130,7 @@
+ 		gicd = (volatile uint32_t *)ml_io_map(GICD_PA, 0x10000);
+ 	}
+ 	uint32_t grp0 = gicd[(0x80 + 4 * w) / 4];
+-	if (sweet_spi_handler == NULL) {
++	if (sweet_spi_handler != gpu_spi) {             /* 0364: Bluetooth's may be there; ours calls it */
+ 		gw(0x38, 0);                            /* RBBM_INT_0_MASK: none yet */
+ 		gw(0x37, 0xffffffffu);
+ 		sweet_spi_handler = gpu_spi;
