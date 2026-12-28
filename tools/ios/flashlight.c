@@ -89,7 +89,12 @@ set_level(id self, SEL s, float to, id *error)
 static BOOL
 power_on(id self, SEL s, id *error)
 {
-	return set_level(self, s, level > 0 ? level : 1, error);
+	(void)self;                     /* only gets a camera chip ready (at a finger's touch): no light yet */
+	(void)s;
+	if (error) {
+		*error = nil;
+	}
+	return YES;
 }
 
 static id
