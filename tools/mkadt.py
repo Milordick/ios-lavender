@@ -114,6 +114,15 @@ def baseband_node():
 
 
 
+def memory_share_node():
+    """Memory lent to the modem (kernel 0368): client 0 = GPS, 2 MB as in the phone's own device tree; the place is unused RAM."""
+    return node('memory-share', [
+        ('AAPL,phandle', u32(0x4d530100)),
+        ('client-ids', u32(0)),
+        ('reg', u64(0x97000000, 0x200000)),
+    ])
+
+
 def bluetooth_node():
     """The Bluetooth half of the WCN3990 (kernel 0363, sweet_bt.c) and what bluetoothd reads: 1 = plain H4 packets, the speed."""
     ldo = lambda i, uv: (0x616f646c, i, 2, 0x6e657773, 1, 0x7675, uv)       # RPM "ldoa": on, microvolts

@@ -91,6 +91,9 @@ void pstore_write(const char *s)
 
 static inline void set_pixel(int x, int y, uint32_t color)
 {
+#ifdef CON_QUIET         /* a release image: a black screen, the text goes to pstore only */
+	color = 0;
+#endif
 	if (x < 0 || x >= FB_W || y < 0 || y >= FB_H)
 		return;
 
