@@ -290,45 +290,46 @@ position(const uint8_t *const t[256])
 		}
 		return;
 	}
-	if (fixes++ == 0) {
-		printf("first position after %.0f s, good to %.0f m\n", (double)(ns - started_ns) / 1e9, circ);
-		fflush(stdout);
-	}
-	unsigned leap = t[0x26] ? *t[0x26] : 18;
 	uint64_t utc = 0;
 	if (t[0x25] != NULL) {
 		memcpy(&utc, t[0x25], 8);
 	}
-	if (utc > GPS_EPOCH_MS) {
-		pb_int(&time, 1, (utc - GPS_EPOCH_MS + leap * 1000ull) * 1000000ull);
-		pb_flt(&time, 2, (t[0x28] ? f32(t[0x28]) : 10.0f) * 1e6f);
-		pb_int(&time, 3, 1);
-		pb_int(&time, 4, leap);
+	if (utc <= GPS_EPOCH_MS) {                      /* iOS would date it 1980 */
+		return;
 	}
+	if (fixes++ == 0) {
+		printf("with it: height %d, its accuracy %d, speed %d, course %d\n", t[0x1a] != NULL, t[0x1c] != NULL, t[0x18] != NULL, t[0x20] != NULL);
+		printf("first position after %.0f s, good to %.0f m\n", (double)(ns - started_ns) / 1e9, circ);
+		fflush(stdout);
+	}
+	unsigned leap = t[0x26] ? *t[0x26] : 18;
+	pb_int(&time, 1, (utc - GPS_EPOCH_MS + leap * 1000ull) * 1000000ull);
+	pb_flt(&time, 2, (t[0x28] ? f32(t[0x28]) : 10.0f) * 1e6f);
+	pb_int(&time, 3, 1);
+	pb_int(&time, 4, leap);
 	pb_int(&time, 5, ns);
 	pb_dbl(&time, 6, (double)ns / 1e9);
 	pb_dbl(&time, 7, 0.01);
 	pb_dbl(&pos, 1, f64(t[0x10]));
 	pb_dbl(&pos, 2, f64(t[0x11]));
-	if (t[0x1a] != NULL) {
-		pb_dbl(&pos, 3, f32(t[0x1a]));
-		pb_dbl(&pos, 4, t[0x1b] ? f32(t[0x1a]) - f32(t[0x1b]) : 0);
-		pb_dbl(&pos, 5, t[0x1c] ? f32(t[0x1c]) : 50);
-	}
+	/* locationd takes a position only with all of the fields 1 to 6 and 8 to 10, and with a height that has an accuracy */
+	float up = t[0x1c] ? f32(t[0x1c]) : 50;
+	pb_dbl(&pos, 3, t[0x1a] ? f32(t[0x1a]) : 0);
+	pb_dbl(&pos, 4, t[0x1a] && t[0x1b] ? f32(t[0x1a]) - f32(t[0x1b]) : 0);
+	pb_dbl(&pos, 5, t[0x1a] == NULL ? 1000 : up > 0 ? up : 50);
 	pb_dbl(&pos, 6, major > 0 ? major : circ);
 	pb_dbl(&pos, 7, minor > 0 ? minor : circ);
 	pb_dbl(&pos, 8, t[0x15] ? f32(t[0x15]) : 0);
+	pb_int(&pos, 9, 1);                             /* source, a bit mask: satellites */
 	pb_int(&pos, 10, circ < 50 ? 75 : circ < 200 ? 50 : 25);
 	pb_int(&pos, 12, t[0x1a] ? 5 : 4);
 	if (t[0x18] != NULL) {
 		pb_dbl(&vel, 1, f32(t[0x18]));
 		pb_dbl(&vel, 2, t[0x19] ? f32(t[0x19]) : 2);
 		pb_dbl(&vel, 3, t[0x1f] ? f32(t[0x1f]) : 0);
-		pb_dbl(&vel, 4, 2);
-		if (t[0x20] != NULL) {
-			pb_dbl(&vel, 5, f32(t[0x20]));
-			pb_dbl(&vel, 6, t[0x21] ? f32(t[0x21]) : 45);
-		}
+		pb_dbl(&vel, 4, t[0x1f] ? 2 : -1);              /* below 0: not known */
+		pb_dbl(&vel, 5, t[0x20] ? f32(t[0x20]) : -1);
+		pb_dbl(&vel, 6, t[0x20] == NULL ? -1 : t[0x21] ? f32(t[0x21]) : 45);
 	}
 	pb_msg(&fix, 1, &time);
 	pb_msg(&fix, 2, &pos);
