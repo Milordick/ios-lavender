@@ -111,6 +111,26 @@ def baseband_node():
 
 
 
+def bluetooth_node():
+    """The Bluetooth half of the WCN3990 (kernel 0363, sweet_bt.c) and what bluetoothd reads: 1 = plain H4 packets, the speed."""
+    ldo = lambda i, uv: (0x616f646c, i, 2, 0x6e657773, 1, 0x7675, uv)       # RPM "ldoa": on, microvolts
+    return node('bluetooth', [
+        ('AAPL,phandle', u32(0x42540100)),
+        ('compatible', cstr('lavender,wcn3990-bt')),
+        ('device_type', cstr('bluetooth')),
+        ('transport-encoding', u32(1)),
+        ('transport-speed', u32(3000000)),
+        ('uart', u32(0xc1af000, 0x200)),                                # BLSP2 UART1
+        ('uart-spi', u32(113)),
+        ('gic', u32(0x17a00000)),
+        ('clock-regs', u32(0x100000, 0x27004, 0x2700c, 0x52004, 15)),   # GCC, branch, divider, bus vote and its bit
+        ('pins', u32(0x03510000, 1, 0x03511000, 1, 0x03512000, 1, 0x03513000, 1)),      # GPIO 16 to 19, function
+        # baud, the UART's divider code, the clock's source and divider, M, N
+        ('uart-speeds', u32(2400, 0x44, 0x2100, 96, 15625, 115200, 0xee, 0x2100, 96, 15625, 3000000, 0xff, 0x118, 0, 0)),
+        ('rpm-requests', u32(*ldo(9, 1800000), *ldo(6, 1304000), *ldo(19, 3312000))),
+    ])
+
+
 def sandbox_node():
     """Programs whose signature asks for one of these profiles are confined by the kernel (0344): they read messages of strangers."""
     return node('sweet-sandbox', [
@@ -314,7 +334,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node()] if lavender else [] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), bluetooth_node()] if lavender else [] if qemu else [ufs]))
 
 
 if __name__ == '__main__':
