@@ -1,0 +1,76 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0375: the flashlight's level, and off when its program goes away
+
+diff --git a/iokit/Kernel/arm/SweetCamIn.cpp b/iokit/Kernel/arm/SweetCamIn.cpp
+--- a/iokit/Kernel/arm/SweetCamIn.cpp
++++ b/iokit/Kernel/arm/SweetCamIn.cpp
+@@ -26,6 +26,26 @@
+ extern "C" int lavender_torch_set(uint32_t ma);
+ extern "C" void proc_selfname(char *buf, int size);
+ extern "C" void sweet_camin_start(void);
++extern "C" int sweet_dt_words(const char *path, const char *prop, uint32_t *out, uint32_t count);
++
++/*
++ * 0375: the level (1 to 100) sets the current, between the two of the device tree's /torch "milliamps" {least, most}; and the light
++ * goes out when the program that lit it goes away.
++ */
++static uint32_t camin_ma[2];
++
++static uint32_t
++camin_current(uint32_t level)
++{
++	if (level == 0) {
++		return 0;
++	}
++	if (camin_ma[1] == 0 || camin_ma[1] < camin_ma[0]) {
++		return 100;             /* no such node: as before */
++	}
++	level = level > 100 ? 100 : level;
++	return camin_ma[0] + (camin_ma[1] - camin_ma[0]) * level / 100;
++}
+ 
+ static uint32_t camin_logs;
+ #define CAMIN_MAX_LOGS 2000
+@@ -58,6 +78,7 @@
+ 	OSDeclareDefaultStructors(AppleH10CamInUserClient);
+ public:
+ 	task_t fTask;
++	bool fLit;
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+ 	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+ 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+@@ -79,7 +100,11 @@
+ IOReturn
+ AppleH10CamInUserClient::clientClose(void)
+ {
+-	IOLog("SWEET CAM: user client closed\n");
++	IOLog("SWEET CAM: user client closed%s\n", fLit ? ", its light goes out" : "");
++	if (fLit) {
++		fLit = false;
++		(void)lavender_torch_set(0);
++	}
+ 	terminate();
+ 	return kIOReturnSuccess;
+ }
+@@ -110,10 +135,12 @@
+ 	case 0x603:             /* EnableTorch(channel, level) */
+ 	case 0x605:             /* SetTorchManualLevel(channel, level) */
+ 		IOLog("SWEET CAM: torch op %#x channel %u level %u\n", op, a0, a1);
+-		(void)lavender_torch_set(a1 ? 100 : 0);
++		fLit = a1 != 0;
++		(void)lavender_torch_set(camin_current(a1));
+ 		break;
+ 	case 0x602:             /* DisableTorch(channel) */
+ 		IOLog("SWEET CAM: torch off, channel %u\n", a0);
++		fLit = false;
+ 		(void)lavender_torch_set(0);
+ 		break;
+ 	case 0x10d:             /* channel info: sensor ID, number of configs */
+@@ -202,6 +229,7 @@
+ 	if (!on) {
+ 		return;
+ 	}
++	(void)sweet_dt_words("IODeviceTree:/torch", "milliamps", camin_ma, 2);
+ 	(void)PE_parse_boot_argn("sweetcamch", &camin_channels, sizeof(camin_channels));
+ 	(void)PE_parse_boot_argn("sweetcamsensor", &camin_sensor, sizeof(camin_sensor));
+ 	(void)PE_parse_boot_argn("sweetcamsf", &camin_setfile, sizeof(camin_setfile));
