@@ -233,6 +233,9 @@ give_time(void)
 	qmi(0x38, t, (uint16_t)(o - t));
 }
 
+#define WORST_M 5000            /* worse than a cell tower's: no help to iOS, which weighs it against Wi-Fi positions */
+static unsigned guesses;
+
 static void
 gps(int on)
 {
@@ -251,6 +254,7 @@ gps(int on)
 		o = tlv(o, 0x13, &every, 4);
 		started_ns = now_ns();
 		fixes = 0;
+		guesses = 0;
 		printf("start: %#x\n", qmi(0x22, t, (uint16_t)(o - t)));
 	} else {
 		o = tlv(t, 1, &s, 1);
@@ -277,6 +281,13 @@ position(const uint8_t *const t[256])
 		circ = major;
 	}
 	if (circ <= 0) {
+		return;
+	}
+	if (circ > WORST_M) {                           /* the modem's guess before it hears satellites */
+		if (guesses++ == 0) {
+			printf("a guess, good to %.0f m: not passed on\n", circ);
+			fflush(stdout);
+		}
 		return;
 	}
 	if (fixes++ == 0) {
@@ -368,15 +379,18 @@ heard(const uint8_t *m, uint32_t n)
 		}
 	} else if (id == 0x25) {
 		/* satellites: a count, then 28 bytes each; the signal is the last float */
-		uint32_t c = t[0x10] != NULL && len[0x10] >= 1 ? t[0x10][0] : 0, heard_n = 0;
+		uint32_t c = t[0x10] != NULL && len[0x10] >= 1 ? t[0x10][0] : 0, heard_n = 0, by[4] = { 0 }, up = 0;
 		float best = 0;
 		for (uint32_t i = 0; i < c && 1 + 28 * (i + 1) <= len[0x10]; i++) {
 			float s = f32(t[0x10] + 1 + 28 * i + 24);
 			heard_n += s > 0;
 			best = s > best ? s : best;
+			by[u32(t[0x10] + 1 + 28 * i + 11) & 3]++;       /* 1 idle, 2 searched, 3 followed */
+			up += f32(t[0x10] + 1 + 28 * i + 16) > 0;       /* only a count: whether the modem knows the sky */
 		}
 		if (heard_n != sats || ++said >= 60) {
-			printf("satellites: %u of %u heard, best %.0f dB, %u positions\n", heard_n, c, best, (unsigned)fixes);
+			printf("satellites: %u of %u heard, best %.0f dB; %u idle, %u searched, %u followed, %u known to be up; %u positions, %u guesses\n",
+			    heard_n, c, best, by[1], by[2], by[3], up, (unsigned)fixes, guesses);
 			sats = heard_n;
 			said = 0;
 		}
@@ -514,6 +528,7 @@ main(int argc, char **argv)
 				if (running) {                  /* locationd is gone: do not go on using power */
 					gps(0);
 				}
+				exit(0);                        /* launchd starts a fresh one for the next locationd */
 			} else if (xpc_get_type(m) == &_xpc_type_dictionary && (d = xpc_dictionary_get_data(m, "gpsdRequest", &n)) != NULL) {
 				request(d, n);
 			}
