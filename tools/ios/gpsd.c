@@ -122,6 +122,41 @@ pb_get(const uint8_t *d, size_t n, unsigned want)
 	return found;
 }
 
+/* a message field of the outermost message; its length */
+static size_t
+pb_sub(const uint8_t *d, size_t n, unsigned want, const uint8_t **out)
+{
+	for (size_t i = 0; i < n;) {
+		uint64_t v[2] = { 0, 0 };
+		for (int k = 0; k < 2; k++) {
+			for (int s = 0; i < n; s += 7) {
+				uint8_t c = d[i++];
+				if (s < 64) {
+					v[k] |= (uint64_t)(c & 0x7f) << s;
+				}
+				if (c < 0x80) {
+					break;
+				}
+			}
+			if (k == 0 && (v[0] & 7) != 0 && (v[0] & 7) != 2) {
+				i += (v[0] & 7) == 1 ? 8 : 4;
+				break;
+			}
+		}
+		if ((v[0] & 7) == 2) {
+			if (v[1] > n - i) {
+				return 0;
+			}
+			if (v[0] >> 3 == want) {
+				*out = d + i;
+				return (size_t)v[1];
+			}
+			i += v[1];
+		}
+	}
+	return 0;
+}
+
 static void
 tell(const char *key, const struct pb *p)
 {
@@ -386,14 +421,34 @@ reader(void *arg)
 }
 
 static void
+status(unsigned type)
+{
+	struct pb s = { .n = 0 };
+	pb_int(&s, 1, now_ns());
+	pb_int(&s, 2, now_ns());
+	pb_int(&s, 3, 1);
+	pb_int(&s, 4, 0);
+	pb_int(&s, 5, (uint64_t)running);
+	indicate(IN_STATUS, type, 9, &s, 0);
+}
+
+static void
 request(const uint8_t *d, size_t n)
 {
 	unsigned type = (unsigned)pb_get(d, n, 3);
 	struct pb r = { .n = 0 };
 	static uint8_t seen[256];
 	if (type < 256 && seen[type] < 3) {
+		const uint8_t *e = NULL;
+		size_t en = type == RQ_EXIT ? pb_sub(d, n, 26, &e) : 0;
 		seen[type]++;
-		printf("locationd asks: %u (%zu bytes)\n", type, n);
+		printf("locationd asks: %u (%zu bytes)", type, n);
+		if (en != 0) {
+			const uint8_t *why = NULL;
+			size_t wn = pb_sub(e, en, 1, &why);
+			printf(", why: %.*s", (int)(wn < 160 ? wn : 160), wn != 0 ? (const char *)why : "");
+		}
+		printf("\n");
 		fflush(stdout);
 	}
 	pb_int(&r, 1, type);
@@ -407,15 +462,13 @@ request(const uint8_t *d, size_t n)
 		gps(0);
 		indicate(IN_STOPPED, type, 20, NULL, 1);
 	} else if (type == RQ_PING) {
-		struct pb s = { .n = 0 };
-		pb_int(&s, 1, now_ns());
-		pb_int(&s, 2, now_ns());
-		pb_int(&s, 3, 1);
-		pb_int(&s, 4, 0);
-		pb_int(&s, 5, (uint64_t)running);
-		indicate(IN_STATUS, type, 9, &s, 0);
-	} else if (type == RQ_EXIT && running) {
-		gps(0);
+		status(type);
+	} else if (type == RQ_EXIT) {
+		/* it means it: locationd waits for a new gpsd, which launchd starts at its next message */
+		if (running) {
+			gps(0);
+		}
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100000000), dispatch_get_main_queue(), ^{ exit(0); });
 	}
 }
 
@@ -466,6 +519,10 @@ main(int argc, char **argv)
 			}
 		});
 		xpc_connection_resume(peer);
+		/* locationd waits 20 s for a first status, and only then says what it wants */
+		status(0);
+		printf("locationd is connected\n");
+		fflush(stdout);
 	});
 	xpc_connection_resume(c);
 	dispatch_main();
