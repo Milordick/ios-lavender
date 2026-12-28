@@ -1,0 +1,44 @@
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -314,7 +314,13 @@
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	sweet_log_append(c, size);
+-	if (sweet_console_muted && !panic_active()) {
++	/* 0369: boot-arg sweetquiet=1 draws no messages from the first one on; they still go to the log, and a panic shows */
++	static int quiet = -1;
++	if (quiet < 0) {
++		quiet = 0;
++		PE_parse_boot_argn("sweetquiet", &quiet, sizeof(quiet));
++	}
++	if ((sweet_console_muted || quiet > 0) && !panic_active()) {
+ 		return;
+ 	}
+ 	if (sweet_log_filter < 0) {
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -6787,6 +6787,13 @@
+ 	}
+ 	int livelog = 1;
+ 	PE_parse_boot_argn("sweetusblog", &livelog, sizeof(livelog));
++	/* 0369: a release image (sweetquiet=1) lets the PC neither read the log nor give commands (ports 5140 to 5142) */
++	int quiet = 0;
++	PE_parse_boot_argn("sweetquiet", &quiet, sizeof(quiet));
++	if (quiet > 0) {
++		livelog = 0;
++		printf("SWEET USB: release image: no log and no commands over USB\n");
++	}
+ 	if (kernel_thread_start(adsp_card_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+@@ -6796,7 +6803,7 @@
+ 	if (ud.ifp != NULL && kernel_thread_start(ud_dhcp_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+-	if (ud.ifp != NULL && kernel_thread_start(ud_fw_thread, NULL, &thread) == KERN_SUCCESS) {
++	if (quiet <= 0 && ud.ifp != NULL && kernel_thread_start(ud_fw_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+ 	if (livelog && ud.ifp != NULL && kernel_thread_start(ud_log_thread, NULL, &thread) == KERN_SUCCESS) {
