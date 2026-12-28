@@ -1,0 +1,142 @@
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -1147,6 +1147,7 @@
+  * Here: the same three servers, every message taken (RESUME_TX on confirm_rx) and its
+  * DIAG_CTRL cmd code logged, nothing sent back.
+  */
++#define PORT_MEMSH          0x4004
+ #define PORT_DIAG_CNTL      0x4010
+ #define PORT_DIAG_DATA      0x4011
+ #define PORT_DIAG_DCI       0x4012
+@@ -7084,6 +7085,105 @@
+ 	}
+ }
+ 
++/*
++ * 0368: the modem borrows memory from the apps processor (QMI 0x34; Android's "memshare"): GPS (client 0) asks for
++ * it at the start, and without it the engine runs but hears nothing. Who gets which memory is in the device tree:
++ * /memory-share, "client-ids" and as many pairs in "reg".
++ */
++#define MEMSH_MAX           4
++static uint64_t ms_reg[2 * MEMSH_MAX];
++static uint32_t ms_id[MEMSH_MAX], ms_n;
++static bool ms_given[MEMSH_MAX];
++
++static bool
++memsh_from_dt(void)
++{
++	IORegistryEntry *e = IORegistryEntry::fromPath("IODeviceTree:/memory-share");
++	if (e == NULL) {
++		return false;
++	}
++	uint32_t ids = ipa_dt(e, "client-ids", ms_id, sizeof(ms_id)) / 4, regs = ipa_dt(e, "reg", ms_reg, sizeof(ms_reg)) / 16;
++	e->release();
++	ms_n = ids < regs ? ids : regs;
++	return ms_n != 0;
++}
++
++/* the client's memory: cleared and opened to the modem at its first request, then its own until the phone restarts */
++static bool
++memsh_give(unsigned i)
++{
++	if (!ms_given[i]) {
++		IOMemoryMap *m = map_phys(ms_reg[2 * i], ms_reg[2 * i + 1], true);
++		if (m == NULL) {
++			return false;
++		}
++		bzero((void *)m->getVirtualAddress(), ms_reg[2 * i + 1]);
++		mb();
++		m->release();
++		static const uint32_t src[] = { VMID_HLOS }, v[] = { VMID_HLOS, VMID_MSS_MSA }, perm[] = { PERM_RW, PERM_RW };
++		ms_given[i] = scm_assign_from(ms_reg[2 * i], ms_reg[2 * i + 1], src, 1, v, perm, 2) == 0;
++	}
++	return ms_given[i];
++}
++
++static void
++memsh_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t *d, uint32_t len)
++{
++	struct qmsg m;
++	uint32_t bytes = 0, client = ~0u, proc = 0, seq = 0;
++	uint16_t l = 0;
++	const uint8_t *v;
++	bool ok = false;
++	unsigned i;
++	qm_init(&m, txn, msg);
++	if ((v = qm_find(d, len, msg == 0x22 ? 2 : 1, &l)) != NULL && l == 4) {
++		memcpy(&client, v, 4);
++	}
++	if ((v = qm_find(d, len, msg == 0x22 ? 3 : 0x10, &l)) != NULL && l == 4) {
++		memcpy(&proc, v, 4);
++	}
++	for (i = 0; i < ms_n && (ms_id[i] != client || proc != 0); i++) {       /* 0: the modem itself */
++	}
++	switch (msg) {
++	case 0x22:                                      /* give me memory */
++		if ((v = qm_find(d, len, 1, &l)) != NULL && l == 4) {
++			memcpy(&bytes, v, 4);
++		}
++		if ((v = qm_find(d, len, 4, &l)) != NULL && l == 4) {
++			memcpy(&seq, v, 4);
++		}
++		ok = i < ms_n && bytes != 0 && bytes <= ms_reg[2 * i + 1] && memsh_give(i);
++		if (ok) {
++			uint8_t a[13] = { 1 };          /* one piece: address, size */
++			qm_result(&m, true);
++			qm_tlv(&m, 0x10, &seq, 4);
++			memcpy(a + 1, &ms_reg[2 * i], 8);
++			memcpy(a + 9, &bytes, 4);
++			qm_tlv(&m, 0x11, a, sizeof(a));
++		} else {
++			uint16_t r[2] = { 1, 2 };       /* no memory */
++			qm_tlv(&m, 2, r, 4);
++			qm_tlv(&m, 0x10, &seq, 4);
++		}
++		break;
++	case 0x23:                                      /* back again: it stays the client's */
++		ok = true;
++		qm_result(&m, true);
++		break;
++	case 0x24:                                      /* how much is there for me */
++		ok = true;
++		bytes = i < ms_n ? (uint32_t)ms_reg[2 * i + 1] : 0;
++		qm_result(&m, true);
++		qm_tlv(&m, 0x10, &bytes, 4);
++		break;
++	default:
++		qm_result(&m, false);
++		break;
++	}
++	LOG("t=%u ms: shared memory: message %x, client %u of processor %u, %u bytes: %s", g_ms, msg, client, proc, bytes, ok ? "yes" : "no");
++	qm_send(&m, PORT_MEMSH, node, port);
++}
++
+ static void
+ svc_announce(void)
+ {
+@@ -7094,9 +7194,13 @@
+ 		{ 0x1001, 0,   PORT_DIAG_CNTL },        /* diag: MODEM_CNTL */
+ 		{ 0x1001, 2,   PORT_DIAG_DATA },        /* diag: MODEM_DATA */
+ 		{ 0x1001, 4,   PORT_DIAG_DCI },         /* diag: MODEM_DCI */
++		{ 0x34, 0x101, PORT_MEMSH },            /* 0368: memory for the modem */
+ 		{ 0x31, 0x101, PORT_IPA },              /* ipa, version 1 instance 1 */
+ 	};
+ 	for (unsigned i = 0; i < sizeof(svc) / sizeof(svc[0]) - (ipa_ok ? 0 : 1); i++) {
++		if (svc[i][2] == PORT_MEMSH && !memsh_from_dt()) {
++			continue;
++		}
+ 		struct qrtr_ctrl c = { QRTR_TYPE_NEW_SERVER, svc[i][0], svc[i][1], QRTR_NODE_APPS, svc[i][2] };
+ 		qrtr_send(QRTR_TYPE_NEW_SERVER, QRTR_PORT_CTRL, q_modem_node, QRTR_PORT_CTRL, &c, sizeof(c));
+ 	}
+@@ -7170,6 +7274,10 @@
+ 	}
+ 	if (dst_port == PORT_IPA) {
+ 		ipa_service_rx(src_node, src_port, txn, msg, len);
++		return true;
++	}
++	if (dst_port == PORT_MEMSH) {
++		memsh_rx(src_node, src_port, txn, msg, data, len);
+ 		return true;
+ 	}
+ 	if (dst_port == PORT_RMTFS) {
