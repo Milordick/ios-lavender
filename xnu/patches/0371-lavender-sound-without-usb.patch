@@ -1,0 +1,101 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -54,6 +54,8 @@
+ #endif
+ void sweet_usb_probe(void);
+ static void sweet_usb_gadget_start(vm_offset_t dwc);
++static void sweet_services_start(void);
++static void usb_state_log(vm_offset_t gcc);
+ /* 0287: XNU also has the RAM above 4 GiB now; memory given to devices stays below */
+ #define SWEET_DMA_MAX_PN        ((ppnum_t)(0xffffffffull >> PAGE_SHIFT))
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -115,6 +117,9 @@
+ 		printf("SWEET USB: clk %-12s CBCR 0x%08x (%s)\n", usb_cbcr[i].name, cbcr[i],
+ 		    (cbcr[i] & CBCR_CLK_OFF) ? "off" : "on");
+ 	}
++	if (usb_lavender) {
++		usb_state_log(gcc);                     /* 0371 */
++	}
+ 	/* DWC3 registers need the GDSC, the master clock and the config-NoC path. */
+ 	clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
+ 	if (!clocks_on) {
+@@ -176,6 +181,29 @@
+ 	QSCRATCH_PA = 0x0a8f8800;
+ 	usb_lavender = true;
+ 	sweet_usb_probe();
++	sweet_services_start();
++}
++
++/*
++ * 0371: what fastboot leaves switched on, for starting USB without it (a boot from the boot partition finds the
++ * clocks off): the USB part of GCC, the reference clock and, with its bus clock on, the PHY.
++ */
++static void
++usb_state_log(vm_offset_t gcc)
++{
++	for (uint32_t o = 0xf000; o < 0xf060; o += 16) {
++		printf("SWEET USB: GCC %05x: %08x %08x %08x %08x\n", o, usb_rd(gcc, o), usb_rd(gcc, o + 4), usb_rd(gcc, o + 8), usb_rd(gcc, o + 12));
++	}
++	printf("SWEET USB: GCC 12000 %08x 88018 %08x 6a004 %08x 05018 %08x\n", usb_rd(gcc, 0x12000), usb_rd(gcc, 0x88018),
++	    usb_rd(gcc, 0x6a004), usb_rd(gcc, 0x5018));
++	if (usb_rd(gcc, 0x6a004) & CBCR_CLK_OFF) {
++		return;
++	}
++	vm_offset_t phy = ml_io_map(QUSB2_PA, 0x180);
++	for (uint32_t o = 0; phy != 0 && o < 0x180; o += 32) {
++		printf("SWEET USB: PHY %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", o, usb_rd(phy, o), usb_rd(phy, o + 4), usb_rd(phy, o + 8),
++		    usb_rd(phy, o + 12), usb_rd(phy, o + 16), usb_rd(phy, o + 20), usb_rd(phy, o + 24), usb_rd(phy, o + 28));
++	}
+ }
+ 
+ /*
+@@ -6457,7 +6485,7 @@
+ 		static char line[80] = "iphone ";
+ 		vnode_t vp = NULLVP;
+ 		off_t size = 0;
+-		if (vnode_open(UM_FILE, FREAD, 0, 0, &vp, ctx) == 0) {
++		if (ud.lock != NULL && vnode_open(UM_FILE, FREAD, 0, 0, &vp, ctx) == 0) {      /* 0371: only with USB */
+ 			(void)vnode_size(vp, &size, ctx);
+ 			if (size > 0 && size < 64 && adsp_card_read(vp, (uint8_t *)line + 7, (uint32_t)size, 0) == 0) {
+ 				um_command(line, out, sizeof(out));
+@@ -6753,6 +6781,18 @@
+ 	return true;
+ }
+ 
++/* 0371: Bluetooth and the sound processor start with or without USB */
++static void
++sweet_services_start(void)
++{
++	extern void sweet_bt_init(void);
++	thread_t thread;
++	sweet_bt_init();
++	if (kernel_thread_start(adsp_card_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ static void
+ sweet_usb_gadget_start(vm_offset_t dwc)
+ {
+@@ -6781,10 +6821,6 @@
+ 	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+-	{                                               /* 0363 */
+-		extern void sweet_bt_init(void);
+-		sweet_bt_init();
+-	}
+ 	int livelog = 1;
+ 	PE_parse_boot_argn("sweetusblog", &livelog, sizeof(livelog));
+ 	/* 0369: a release image (sweetquiet=1) lets the PC neither read the log nor give commands (ports 5140 to 5142) */
+@@ -6794,9 +6830,6 @@
+ 		livelog = 0;
+ 		printf("SWEET USB: release image: no log and no commands over USB\n");
+ 	}
+-	if (kernel_thread_start(adsp_card_thread, NULL, &thread) == KERN_SUCCESS) {
+-		thread_deallocate(thread);
+-	}
+ 	if (ud.lock != NULL && kernel_thread_start(um_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
