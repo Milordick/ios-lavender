@@ -1,0 +1,201 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2217,6 +2217,14 @@
+ static volatile uint32_t snd_route;
+ static bool ear_hold, ear_good;
+ static bool ear_hp;             /* 0335: the path goes to the headphone jack, not to the earpiece */
++/*
++ * 0362: a call's voice was not heard in the headphones, though they had the same settings as for music. How a call uses them,
++ * "call try N", also during a call: 1 = one channel for both ears, 2 = the ADSP's plain chain, 4 = without the volume table.
++ * All three together are what the earpiece has in calls, where the voice was heard.
++ */
++static volatile uint32_t vc_try = 7;
++static bool ear_mono;           /* the path to the headphones carries one channel */
++#define EAR_2CH         (ear_hp && !ear_mono)
+ static volatile int hp_vol = 0;         /* dB, in the digital codec; 0356: as Android and as heard by ear, -30 before */
+ static volatile bool jack_on = true;
+ static volatile uint32_t jack_in;       /* 0336: 1 = a plug is in */
+@@ -3277,7 +3285,7 @@
+ 	bool rsp, failed, asked, attached, started;
+ 	bool spk;                                       /* 0346: this one goes to the speaker */
+ 	volatile uint32_t mute, cancel;                 /* 0346: the microphone is off; the ADSP's echo canceller */
+-	uint32_t muted;
++	uint32_t muted, tried;                          /* 0362: vc_try of this voice path */
+ 	uint64_t until;
+ 	char name[20];
+ } vc;
+@@ -3287,6 +3295,9 @@
+ /* 0346: which path a call holds, or is waiting for */
+ #define vc_spk()        (vc.step != 0 ? vc.spk : vc.want && !vc.failed && snd_route == 0)
+ #define vc_ear()        (vc.step != 0 ? !vc.spk : vc.want && !vc.failed && snd_route != 0)
++/* 0362: should the headphones' path carry one channel now; is the path that is on another one than wanted */
++#define ear_mono_want() (snd_route == 2 && vc_ear() && (vc_try & 1) != 0)
++#define ear_other()     (ear_hp != (snd_route == 2) || ear_mono != ear_mono_want())
+ /* 0348: the amplifier's level in calls ("call amp N"). The plug-in's bass filter and heat guard do not see this sound,
+  * but it is only a voice, and arrives weaker than music: levels 3 and 4 were heard, but too quiet (0349). */
+ static volatile unsigned vc_amp = 6;
+@@ -4133,8 +4144,8 @@
+ 		break;
+ 	}
+ 	case 6: {       /* ADM_CMD_DEVICE_OPEN_V5: playback, port, null topology, stereo 16 bit 48 kHz */
+-		uint32_t m[7] = { 1u << 16, port | (0xffffu << 16), 0x00010312, (sa.ear && !ear_hp ? 1 : 2) | (16u << 16), 48000,
+-			          sa.ear && !ear_hp ? 3 : 0x0201, 0 };                     /* the earpiece: mono, front centre */
++		uint32_t m[7] = { 1u << 16, port | (0xffffu << 16), 0x00010312, (sa.ear && !EAR_2CH ? 1 : 2) | (16u << 16), 48000,
++			          sa.ear && !EAR_2CH ? 3 : 0x0201, 0 };                     /* the earpiece: mono, front centre */
+ 		snd_cmd(8, 0x00010326u, (uint16_t)port, (uint16_t)port, token, m, sizeof(m));
+ 		break;
+ 	}
+@@ -4228,7 +4239,7 @@
+ 		                            "open device", "route", "format", "run", "play", "close stream", "close device",
+ 		                            "port stop", "clock off" };
+ 	if (sa.step == 0) {
+-		if (ear_step == EAR_HOLD && (!vc_ear() || (vc.step == 0 && ear_hp != (snd_route == 2))) && (!sa.want || sa.fails >= 3 || snd_route == 0 || ear_hp != (snd_route == 2))) {
++		if (ear_step == EAR_HOLD && (!vc_ear() || (vc.step == 0 && ear_other())) && (!sa.want || sa.fails >= 3 || snd_route == 0 || ear_other())) {
+ 			ear_hold = false;               /* 0330: on, but nobody needs it any more */
+ 			sa.ear_asked = false;
+ 			return;
+@@ -4255,6 +4266,7 @@
+ 				ear_hold = true;
+ 				ear_good = true;
+ 				ear_hp = snd_route == 2;
++				ear_mono = ear_mono_want();
+ 				ear_go(1);
+ 			}
+ 			return;
+@@ -4268,7 +4280,7 @@
+ 		if (!sa.ear && (vc_spk() ? vc_amp : amp_level) != amp_level_set) {
+ 			amp_apply_level();
+ 		}
+-		if ((sa.ear != (snd_route != 0) || (sa.ear && ear_hp != (snd_route == 2))) && (sa.ear || vc.step == 0 || !vc.spk)) {       /* 0330: the other output: build it all again */
++		if ((sa.ear != (snd_route != 0) || (sa.ear && ear_other())) && (sa.ear || vc.step == 0 || !vc.spk)) {       /* 0330: the other output: build it all again */
+ 			sa_go(11);
+ 			return;
+ 		}
+@@ -4975,7 +4987,7 @@
+ 			mic_dig_bits(0x5c + r, 0xff, 0);
+ 		}
+ 	}
+-	mic_dig_bits(0x18c, 0x3f, on ? 4 : 0);          /* input 2: I2S RX2 */
++	mic_dig_bits(0x18c, 0x3f, on ? (ear_mono ? 3 : 4) : 0);  /* input 2: I2S RX2, or RX1 again */
+ 	mic_dig_bits(0x20, 2, on ? 2 : 0);
+ }
+ 
+@@ -5009,7 +5021,17 @@
+ 	}
+ 	printf("SWEET EAR: %s: 93 %02x 97 %02x 9a %02x 9b %02x 9c %02x 9d %02x 9e %02x a0 %02x a1 %02x 80 %02x c2 %02x c3 %02x; 48 %02x 49 %02x 4a %02x 52 %02x (%d)\n",
+ 	    when, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], e);
++	static const uint16_t q[12] = { 0xf183, 0xf185, 0xf191, 0xf192, 0xf194, 0xf196, 0xf142, 0xf144, 0xf150, 0xf151, 0xf160, 0xf161 };
++	uint8_t w[12] = { 0 };
++	for (unsigned i = 0; i < 12; i++) {
++		(void)lavender_codec_read(q[i], &w[i]);
++	}
++	printf("SWEET EAR: %s: 83 %02x 85 %02x 91 %02x 92 %02x 94 %02x 96 %02x; 142 %02x 144 %02x 150 %02x 151 %02x 160 %02x 161 %02x\n",
++	    when, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]);
+ 	if (mic_dig && mic.mclk) {
++		printf("SWEET EAR: %s: digital 48 %x 4c %x 68 %x 6c %x 70 %x 74 %x 7c %x 18c %x 1a0 %x, %u channel\n", when, mic_dig[0x48 / 4],
++		    mic_dig[0x4c / 4], mic_dig[0x68 / 4], mic_dig[0x6c / 4], mic_dig[0x70 / 4], mic_dig[0x74 / 4], mic_dig[0x7c / 4],
++		    mic_dig[0x18c / 4], mic_dig[0x1a0 / 4], EAR_2CH ? 2 : 1);
+ 		printf("SWEET EAR: %s: digital 0c %x 20 %x 24 %x 28 %x 50 %x 54 %x 5c %x a4 %x 180 %x\n", when, mic_dig[0x0c / 4],
+ 		    mic_dig[0x20 / 4], mic_dig[0x24 / 4], mic_dig[0x28 / 4], mic_dig[0x50 / 4], mic_dig[0x54 / 4], mic_dig[0x5c / 4],
+ 		    mic_dig[0xa4 / 4], mic_dig[0x180 / 4]);
+@@ -5043,7 +5065,7 @@
+ 		afe_clk(token, EAR_IBIT, 1536000, 1);
+ 		break;
+ 	case 4:
+-		afe_i2s(token, EAR_PORT, ear_hp);
++		afe_i2s(token, EAR_PORT, EAR_2CH);
+ 		break;
+ 	case 5:                                         /* RX1: 48 kHz, 16 bits, muted, 0 dB */
+ 		mic_dig_bits(0x0c, 0x2f, 0x23);
+@@ -5251,7 +5273,8 @@
+ }
+ 
+ #define VC_RX           (vc.spk ? AFE_PORT_PRI_MI2S_RX : EAR_PORT)
+-#define VC_RXCH         (vc.spk || ear_hp ? 2 : 1)
++#define VC_RXCH         (vc.spk || EAR_2CH ? 2 : 1)
++#define VC_HP(bit)      (!vc.spk && ear_hp && (vc.tried & (bit)) == 0)
+ 
+ static void
+ vc_go(uint32_t step)
+@@ -5278,7 +5301,7 @@
+ 	}
+ 	case 5: {
+ 		struct { uint16_t dir, tx; uint32_t tx_top; uint16_t rx; uint32_t rx_top, profile, mode; uint16_t ec; char name[20]; }
+-		__attribute__((packed)) m = { 2, MIC_PORT, vc.cancel ? 0x00010F71 : 0x00010F70, (uint16_t)VC_RX, vc.spk || ear_hp ? 0x00010F77 : 0x00010F70, 0x0001135E, 0x00010F7C, 0xffff, { 0 } };
++		__attribute__((packed)) m = { 2, MIC_PORT, vc.cancel ? 0x00010F71 : 0x00010F70, (uint16_t)VC_RX, vc.spk || VC_HP(2) ? 0x00010F77 : 0x00010F70, 0x0001135E, 0x00010F7C, 0xffff, { 0 } };
+ 		vc_send(11, vc.version >= 22 ? 0x00013169u : 0x000112BFu, &m, sizeof(m));
+ 		break;
+ 	}
+@@ -5432,7 +5455,7 @@
+ 			return;
+ 		}
+ 		/* 0346: the speaker: sa_tick() switches it on for us */
+-		bool ear = ear_step == EAR_HOLD && ear_hold && ear_hp == (snd_route == 2);
++		bool ear = ear_step == EAR_HOLD && ear_hold && !ear_other();
+ 		if (snd_route != 0 && !ear) {
+ 			if (sa.step != 0 || ear_step != 0 || !mic_steady()) {
+ 				return;                         /* something is on its way up or down */
+@@ -5446,6 +5469,7 @@
+ 			ear_hold = true;
+ 			ear_good = true;
+ 			ear_hp = snd_route == 2;
++			ear_mono = ear_mono_want();
+ 			ear_go(1);
+ 			return;
+ 		}
+@@ -5453,6 +5477,7 @@
+ 			vc.spk = snd_route == 0;
+ 			vc.asked = vc.attached = vc.started = false;
+ 			vc.muted = 0;
++			vc.tried = vc_try;
+ 			vc_vol_set = 99;
+ 			vc_vol_status = 0xffffffff;
+ 			vt.reg = false;
+@@ -5462,7 +5487,7 @@
+ 		return;
+ 	}
+ 	if (s == VC_RUN) {
+-		if (!vc.want || vc.spk != (snd_route == 0) || (!vc.spk && ear_hp != (snd_route == 2))) {
++		if (!vc.want || vc.spk != (snd_route == 0) || (!vc.spk && (ear_hp != (snd_route == 2) || (ear_hp && vc.tried != vc_try)))) {
+ 			vc_go(14);                              /* over, or iOS wants the other output: from the start again */
+ 		} else if (vc.mute != vc.muted) {
+ 			uint16_t m[3] = { 0, vc.mute != 0, 20 };        /* the microphone's direction, 20 ms */
+@@ -5499,7 +5524,7 @@
+ 	} else if (s >= 16) {
+ 		vc.ports[18 - s] = 0;
+ 	}
+-	vc_go(s == 9 && (vc.spk || ear_hp) && vt.size != 0 ? 20 : s == 15 ? 22 : s + 1);
++	vc_go(s == 9 && (vc.spk || VC_HP(4)) && vt.size != 0 ? 20 : s == 15 ? 22 : s + 1);
+ }
+ 
+ /*
+@@ -6136,6 +6161,20 @@
+ 			*(snd_route == 2 ? &vc_hpvol : &vc_vol) = (unsigned)(c[10] - '0');       /* of the output in use */
+ 		}
+ 		snprintf(out, n, "step %u of %u; the ADSP has %u, its answer 0x%x", snd_route == 2 ? vc_hpvol : vc_vol, vt.steps, vc_vol_set, vc_vol_status);
++	} else if (strncmp(c, "call try", 8) == 0) {    /* 0362: how a call uses the headphones */
++		if (c[8] == ' ' && c[9] >= '0' && c[9] <= '7' && c[10] == 0) {
++			vc_try = (uint32_t)(c[9] - '0');
++		}
++		snprintf(out, n, "%u wanted, %u in use: %s, %s chain, %s volume table", vc_try, vc.tried, vc_try & 1 ? "one channel" : "two channels",
++		    vc_try & 2 ? "plain" : "default", vc_try & 4 ? "no" : "with");
++	} else if (strcmp(c, "call tone") == 0) {       /* 0362: half a second from the ADSP's own tone maker to the call's output */
++		uint32_t d[5] = { 500, 0, 1336 | (770u << 16), 0x1000 | (1u << 16), VC_RX };
++		if (vc.step != VC_RUN) {
++			snprintf(out, n, "no: only while a call's sound is on");
++		} else {
++			apr_send_svc(APR_SVC_AFE, 0x00010102u, EAR_CMD + 99, d, sizeof(d));
++			snprintf(out, n, "sent");
++		}
+ 	} else if (strcmp(c, "diag clear") == 0) {      /* 0352: room for the ADSP's messages from here on */
+ 		dg_len = 0;
+ 		snprintf(out, n, "ok");
+@@ -6244,6 +6283,7 @@
+ 			snprintf(out, n, "busy");
+ 		} else {
+ 			ear_hp = c[0] == 'h';
++			ear_mono = false;
+ 			ear_cmd = true;
+ 			snprintf(out, n, "ok");
+ 		}

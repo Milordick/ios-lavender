@@ -1,0 +1,978 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -37,6 +37,7 @@
+ #include <net/kpi_interface.h>
+ #include <net/kpi_protocol.h>
+ #include <netinet/in.h>
++#include <netinet/tcp.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ /*
+@@ -252,12 +253,20 @@
+ #define UD_RX           0x2000          /* one received frame */
+ #define UD_TX           0x2800          /* one frame to send */
+ #define UD_FRAME_MAX    0x800
+-#define UD_SIZE         0x4000
++#define UD_TRB_MRX      0x1060          /* 0352: ep3 OUT and IN: the iPhone's mux */
++#define UD_TRB_MTX      0x1070
++#define UD_MTX          0x4000
++#define UD_MTX_SIZE     0x4000u
++#define UD_MRX          0x8000
++#define UD_MRX_SIZE     0x10000u
++#define UD_SIZE         0x18000
+ 
+ /* Physical endpoints: 2n = OUT, 2n+1 = IN */
+ #define EP_RX           2               /* 0x01 bulk OUT */
+ #define EP_TX           3               /* 0x81 bulk IN */
+ #define EP_INT          5               /* 0x82 interrupt IN */
++#define EP_MRX          6               /* 0x03 bulk OUT, mux */
++#define EP_MTX          7               /* 0x83 bulk IN, mux */
+ #define TRBCTL_NORMAL   (1u << 4)
+ 
+ #define UD_TXQ          32
+@@ -279,8 +288,14 @@
+ 	mbuf_t      txq[UD_TXQ];
+ 	unsigned    txq_head, txq_count;
+ 	bool        tx_busy;
+-	uint8_t     running[6];     /* 0300: 0x80 | transfer resource of a started transfer, per endpoint */
++	uint8_t     running[8];     /* 0300: 0x80 | transfer resource of a started transfer, per endpoint */
+ 	uint64_t    rx_frames, tx_frames;
++	/* 0352: seen as an iPhone */
++	bool        iphone, keep;
++	volatile bool seen, mrx_ready, mtx_busy, mtx_zero;
++	volatile uint32_t gen, want, mrx_len;
++	uint64_t    until;
++	char        serial[48];
+ } ud;
+ 
+ static inline void
+@@ -444,6 +459,30 @@
+ 	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                /* ep 0x01 bulk OUT, 512 */
+ };
+ 
++/* 0352: Apple's driver on the PC takes the product, and interface 1 of it; 0 is the camera's place, left empty */
++static uint8_t ud_ip_dev_desc[18] = {
++	18, 1, 0x00, 0x02, 0xef, 0x02, 0x01, 64,
++	0xac, 0x05, 0xa8, 0x12, 0x00, 0x10, 1, 2, 3, 1,
++};
++static const uint8_t ud_ip_cfg_desc[126] = {
++	9, 2, 126, 0, 4, 1, 0, 0x80, 250,               /* config: 4 interfaces, 500 mA */
++	9, 4, 0, 0, 0, 0xff, 0xff, 0xff, 0,
++	9, 4, 1, 0, 2, 0xff, 0xfe, 0x02, 0,             /* the mux */
++	7, 5, 0x03, 0x02, 0x00, 0x02, 0,
++	7, 5, 0x83, 0x02, 0x00, 0x02, 0,
++	8, 0x0b, 2, 2, 0x02, 0x0d, 0x00, 0,             /* interfaces 2-3: CDC NCM, as above */
++	9, 4, 2, 0, 1, 0x02, 0x0d, 0x00, 0,
++	5, 0x24, 0x00, 0x10, 0x01,
++	5, 0x24, 0x06, 2, 3,
++	13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0,
++	6, 0x24, 0x1a, 0x00, 0x01, 0x00,
++	7, 5, 0x82, 0x03, 16, 0, 9,
++	9, 4, 3, 0, 0, 0x0a, 0x00, 0x01, 0,
++	9, 4, 3, 1, 2, 0x0a, 0x00, 0x01, 0,
++	7, 5, 0x81, 0x02, 0x00, 0x02, 0,
++	7, 5, 0x01, 0x02, 0x00, 0x02, 0,
++};
++
+ static inline void
+ le16(uint8_t *p, uint32_t v)
+ {
+@@ -470,7 +509,7 @@
+ 	if (idx >= sizeof(ud_strings) / sizeof(ud_strings[0])) {
+ 		return 0;
+ 	}
+-	const char *str = ud_strings[idx];
++	const char *str = !ud.iphone ? ud_strings[idx] : idx == 1 ? "Apple Inc." : idx == 2 ? "iPhone" : idx == 3 ? ud.serial : ud_strings[idx];
+ 	uint32_t n = 2;
+ 	for (; *str && n < 126; str++) {
+ 		out[n++] = (uint8_t)*str;
+@@ -490,7 +529,7 @@
+ {
+ 	uint8_t *n = (uint8_t *)(ud.dma + UD_NOTIFY);
+ 	n[0] = 0xa1; n[1] = 0x2a;
+-	n[2] = 0; n[3] = 0; n[4] = 0; n[5] = 0;
++	n[2] = 0; n[3] = 0; n[4] = ud.iphone ? 2 : 0; n[5] = 0;
+ 	n[6] = 8; n[7] = 0;
+ 	le32(n + 8, 480000000u);
+ 	le32(n + 12, 480000000u);
+@@ -505,7 +544,7 @@
+ 	uint8_t *n = (uint8_t *)(ud.dma + UD_NOTIFY);
+ 	n[0] = 0xa1; n[1] = 0x00;       /* NETWORK_CONNECTION */
+ 	n[2] = 1; n[3] = 0;             /* connected */
+-	n[4] = 0; n[5] = 0;             /* interface 0 */
++	n[4] = ud.iphone ? 2 : 0; n[5] = 0;     /* the interface */
+ 	n[6] = 0; n[7] = 0;
+ 	ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 8, TRBCTL_NORMAL);
+ }
+@@ -525,10 +564,14 @@
+ 	}
+ 	lck_mtx_lock(ud.lock);
+ 	ud.configured = false;
++	ud.gen++;
+ 	ud_end_transfer(EP_RX);
+ 	ud_end_transfer(EP_TX);
+ 	ud_end_transfer(EP_INT);
+-	dwc_wr(DALEPENA, dwc_rd(DALEPENA) & ~((1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT)));
++	ud_end_transfer(EP_MRX);
++	ud_end_transfer(EP_MTX);
++	ud.mrx_ready = ud.mtx_busy = ud.mtx_zero = false;
++	dwc_wr(DALEPENA, dwc_rd(DALEPENA) & ~((1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT) | (1u << EP_MRX) | (1u << EP_MTX)));
+ 	while (ud.txq_count > 0) {
+ 		mbuf_freem(ud.txq[ud.txq_head]);
+ 		ud.txq_head = (ud.txq_head + 1) % UD_TXQ;
+@@ -557,9 +600,22 @@
+ 		printf("SWEET USB: data endpoints setup failed\n");
+ 		return;
+ 	}
++	if (ud.iphone) {
++		if (ud_epcmd(EP_MRX, DEPCMD_SETEPCONFIG, (2u << 1) | (512u << 3), (1u << 8) | ((uint32_t)EP_MRX << 25), 0) ||
++		    ud_epcmd(EP_MRX, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) ||
++		    ud_epcmd(EP_MTX, DEPCMD_SETEPCONFIG, (2u << 1) | (512u << 3) | (3u << 17), (1u << 8) | ((uint32_t)EP_MTX << 25), 0) ||
++		    ud_epcmd(EP_MTX, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) {
++			printf("SWEET USB: mux endpoints setup failed\n");
++			return;
++		}
++		dwc_wr(DALEPENA, dwc_rd(DALEPENA) | (1u << EP_MRX) | (1u << EP_MTX));
++	}
+ 	dwc_wr(DALEPENA, dwc_rd(DALEPENA) | (1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT));
+ 	ud.configured = true;
+ 	ud_rx_arm();
++	if (ud.iphone) {
++		ud_start_trb(EP_MRX, UD_TRB_MRX, UD_MRX, UD_MRX_SIZE, TRBCTL_NORMAL);
++	}
+ 	printf("SWEET USB: ECM endpoints configured\n");
+ }
+ 
+@@ -607,14 +663,18 @@
+ 	} else if (req == 6) {          /* GET_DESCRIPTOR */
+ 		switch (value >> 8) {
+ 		case 1:
+-			if (ud_ncm) {
++			if (ud.iphone) {
++				memcpy(data, ud_ip_dev_desc, sizeof(ud_ip_dev_desc)); n = sizeof(ud_ip_dev_desc);
++			} else if (ud_ncm) {
+ 				memcpy(data, ud_ncm_dev_desc, sizeof(ud_ncm_dev_desc)); n = sizeof(ud_ncm_dev_desc);
+ 			} else {
+ 				memcpy(data, ud_dev_desc, sizeof(ud_dev_desc)); n = sizeof(ud_dev_desc);
+ 			}
+ 			break;
+ 		case 2:
+-			if (ud_ncm) {
++			if (ud.iphone) {
++				memcpy(data, ud_ip_cfg_desc, sizeof(ud_ip_cfg_desc)); n = sizeof(ud_ip_cfg_desc);
++			} else if (ud_ncm) {
+ 				memcpy(data, ud_ncm_cfg_desc, sizeof(ud_ncm_cfg_desc)); n = sizeof(ud_ncm_cfg_desc);
+ 			} else {
+ 				memcpy(data, ud_cfg_desc, sizeof(ud_cfg_desc)); n = sizeof(ud_cfg_desc);
+@@ -637,7 +697,7 @@
+ 	} else if (req == 0) {          /* GET_STATUS */
+ 		data[0] = 0; data[1] = 0; n = 2;
+ 	} else if (req == 11) {         /* SET_INTERFACE */
+-		if (index == 1) {
++		if (index == (ud.iphone ? 3 : 1)) {
+ 			ud.data_alt = (uint8_t)value;
+ 			if (value == 1 && ud.configured) {
+ 				ud_ntb_seq = 0;
+@@ -649,7 +709,7 @@
+ 			}
+ 		}
+ 	} else if (req == 10) {         /* GET_INTERFACE */
+-		data[0] = index == 1 ? ud.data_alt : 0; n = 1;
++		data[0] = index == (ud.iphone ? 3 : 1) ? ud.data_alt : 0; n = 1;
+ 	} else if (req == 1 || req == 3) { /* CLEAR/SET_FEATURE (halt, remote wakeup) */
+ 	} else {
+ 		ok = false;
+@@ -924,6 +984,548 @@
+ 	printf("SWEET USB: ue0 192.168.7.2/24 %s (err %d)\n", err ? "NOT configured" : "up", err);
+ }
+ 
++static uint64_t sa_in_ms(uint32_t ms);
++/*
++ * ---- 0352: iTunes sees an iPhone ----
++ * "usb iphone SERIAL" (or the file UM_FILE at a start) takes the device off the bus and brings it back as Apple's
++ * USB driver knows it: interface 1 (vendor class, 0xfe/2) with two bulk endpoints carries many connections in one
++ * stream, each to a TCP port of the phone's 127.0.0.1; our network function follows as interfaces 2 and 3. The
++ * services behind it (lockdownd and what it starts) want a caller that is the kernel, which we are.
++ * The stream, all big endian: {protocol, length}, from version 2 on also {0xfeedface, sent, received}; protocol 0 is
++ * the greeting {major, minor, 0}, 2 the start of version 2, 6 a TCP header and data. No retransmissions: USB is safe.
++ * If nobody on the PC's side reaches us over the network within UM_TRY_MS, the plain device comes back.
++ */
++#define UM_FILE         "/private/var/sweet-usb-iphone"
++#define UM_TRY_MS       90000u
++#define UM_CONNS        48
++#define UM_WINDOW       65536u                  /* what the PC may have under way in one connection */
++#define UM_BUF          131072u
++#define UM_MAX          (UD_MTX_SIZE - 512u)
++#define UM_SYN          0x02
++#define UM_RST          0x04
++#define UM_ACK          0x10
++
++struct um_conn {
++	socket_t so;
++	uint16_t pc, port;                              /* the PC's number for it, and the phone's port */
++	uint8_t state;                                  /* 0 free, 1 connecting, 2 open, 3 to be refused or closed */
++	bool synack;
++	uint32_t seq, seen, got, told;                  /* sent, of that acknowledged, received, of that acknowledged by us */
++	uint32_t window;
++	uint8_t *in;                                    /* a ring: from the PC, not yet taken by the socket */
++	uint32_t head, count;
++	uint64_t until;
++};
++static struct {
++	struct um_conn c[UM_CONNS];
++	uint8_t *buf;                                   /* the stream from the PC, until a packet is whole */
++	uint32_t have;
++	uint32_t next;
++	uint16_t tx, rx;
++	uint32_t version;
++	bool hello;                                     /* the greeting is to be answered */
++	uint32_t opened, refused, bad;
++	uint64_t in, out;
++} um;
++
++static void
++be16w(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v >> 8);
++	p[1] = (uint8_t)v;
++}
++static void
++be32w(uint8_t *p, uint32_t v)
++{
++	be16w(p, v >> 16);
++	be16w(p + 2, v);
++}
++static uint32_t
++be16r(const uint8_t *p)
++{
++	return (uint32_t)p[0] << 8 | p[1];
++}
++static uint32_t
++be32r(const uint8_t *p)
++{
++	return be16r(p) << 16 | be16r(p + 2);
++}
++
++static void
++um_free(struct um_conn *c)
++{
++	if (c->so != NULL) {
++		sock_close(c->so);
++	}
++	if (c->in != NULL) {
++		kfree_data(c->in, UM_WINDOW);
++	}
++	bzero(c, sizeof(*c));
++}
++
++static void
++um_connect(struct um_conn *c)
++{
++	struct sockaddr_in to;
++	int one = 1, room = 131072;
++	c->in = kalloc_data(UM_WINDOW, Z_WAITOK);
++	c->until = sa_in_ms(5000);
++	bzero(&to, sizeof(to));
++	to.sin_len = sizeof(to);
++	to.sin_family = AF_INET;
++	to.sin_port = htons(c->port);
++	to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	errno_t e = c->in == NULL ? ENOMEM : sock_socket(PF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, NULL, &c->so);
++	if (e != 0) {
++		c->so = NULL;
++	} else {
++		(void)sock_setsockopt(c->so, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++		(void)sock_setsockopt(c->so, SOL_SOCKET, SO_SNDBUF, &room, sizeof(room));
++		e = sock_connect(c->so, (struct sockaddr *)&to, MSG_DONTWAIT);
++	}
++	c->state = e == 0 || e == EINPROGRESS ? 1 : 3;
++	um.refused += c->state == 3;
++}
++
++/* a packet from the PC */
++static void
++um_packet(const uint8_t *p, uint32_t len)
++{
++	uint32_t proto = be32r(p), hl = proto == 0 || um.version < 2 ? 8 : 16;
++	struct um_conn *c = NULL, *f = NULL;
++	if (proto == 0) {
++		if (len < 16) {
++			return;
++		}
++		for (int i = 0; i < UM_CONNS; i++) {
++			um_free(&um.c[i]);
++		}
++		um.version = be32r(p + 8) >= 2 ? 2 : 1;
++		um.tx = um.rx = 0;
++		um.hello = true;
++		printf("SWEET MUX: the PC says version %u.%u\n", be32r(p + 8), be32r(p + 12));
++		return;
++	}
++	if (len < hl) {
++		return;
++	}
++	if (hl == 16) {
++		um.rx = (uint16_t)be16r(p + 12);
++	}
++	p += hl;
++	len -= hl;
++	if (proto != 6) {
++		printf("SWEET MUX: protocol %u, %u bytes\n", proto, len);
++		return;
++	}
++	if (len < 20) {
++		um.bad++;
++		return;
++	}
++	uint16_t pc = (uint16_t)be16r(p), port = (uint16_t)be16r(p + 2);
++	uint32_t off = (uint32_t)(p[12] >> 4) * 4;
++	uint8_t fl = p[13];
++	for (int i = 0; i < UM_CONNS; i++) {
++		if (um.c[i].state != 0 && um.c[i].pc == pc && um.c[i].port == port) {
++			c = &um.c[i];
++		} else if (um.c[i].state == 0 && f == NULL) {
++			f = &um.c[i];
++		}
++	}
++	if (off < 20 || off > len) {
++		um.bad++;
++		return;
++	}
++	if (fl & UM_RST) {
++		if (c != NULL) {
++			um_free(c);
++		}
++		return;
++	}
++	if (fl & UM_SYN) {
++		c = c != NULL ? c : f;
++		if (c == NULL) {
++			um.bad++;                               /* all in use: the PC gives up by itself */
++			return;
++		}
++		um_free(c);
++		c->pc = pc;
++		c->port = port;
++		c->got = c->told = be32r(p + 4) + 1;
++		c->window = be16r(p + 14) << 8;
++		c->seen = 1;
++		um.opened++;
++		um_connect(c);
++		return;
++	}
++	if (c == NULL) {
++		return;                                         /* for one that is gone; the PC was told */
++	}
++	if (fl & UM_ACK) {
++		c->seen = be32r(p + 8);
++		c->window = be16r(p + 14) << 8;
++	}
++	p += off;
++	len -= off;
++	if (len > UM_WINDOW - c->count) {                       /* more than it was allowed */
++		um.bad++;
++		c->state = 3;
++		return;
++	}
++	while (len != 0) {
++		uint32_t at = (c->head + c->count) % UM_WINDOW, k = MIN(len, UM_WINDOW - at);
++		memcpy(c->in + at, p, k);
++		c->count += k;
++		p += k;
++		len -= k;
++	}
++}
++
++/* one transfer from the PC has come */
++static void
++um_receive(const uint8_t *p, uint32_t len)
++{
++	uint32_t o = 0;
++	um.in += len;
++	if (len > UM_BUF - um.have) {
++		um.have = 0;
++		um.bad++;
++		return;
++	}
++	memcpy(um.buf + um.have, p, len);
++	um.have += len;
++	while (um.have - o >= 8) {
++		uint32_t n = be32r(um.buf + o + 4);
++		if (n < 8 || n > UM_BUF) {
++			printf("SWEET MUX: a packet of %u bytes: out of step\n", n);
++			um.bad++;
++			o = um.have;
++			break;
++		}
++		if (n > um.have - o) {
++			break;
++		}
++		um_packet(um.buf + o, n);
++		o += n;
++	}
++	um.have -= o;
++	if (um.have != 0 && o != 0) {
++		memmove(um.buf, um.buf + o, um.have);
++	}
++}
++
++static void
++um_start(uint32_t len)                                          /* what lies in the send buffer */
++{
++	lck_mtx_lock(ud.lock);
++	if (ud.configured && ud.iphone) {
++		ud.mtx_busy = true;
++		ud.mtx_zero = len != 0 && (len % 512) == 0;     /* an empty packet must end it */
++		ud_start_trb(EP_MTX, UD_TRB_MTX, UD_MTX, len, TRBCTL_NORMAL);
++		um.out += len;
++	}
++	lck_mtx_unlock(ud.lock);
++}
++
++static void
++um_tcp(struct um_conn *c, uint8_t flags, uint32_t len)          /* the data is in its place already */
++{
++	uint8_t *b = (uint8_t *)(ud.dma + UD_MTX);
++	uint32_t hl = um.version < 2 ? 8 : 16;
++	be32w(b, 6);
++	be32w(b + 4, hl + 20 + len);
++	if (hl == 16) {
++		be32w(b + 8, 0xfeedface);
++		be16w(b + 12, um.tx++);
++		be16w(b + 14, um.rx);
++	}
++	b += hl;
++	be16w(b, c->port);
++	be16w(b + 2, c->pc);
++	be32w(b + 4, c->seq);
++	be32w(b + 8, c->got);
++	b[12] = 5 << 4;
++	b[13] = flags;
++	be16w(b + 14, UM_WINDOW >> 8);
++	be32w(b + 16, 0);
++	c->told = c->got;
++	c->seq += len + ((flags & UM_SYN) ? 1 : 0);
++	um_start(hl + 20 + len);
++}
++
++/* the sockets' side of one connection; true: there was something to do */
++static bool
++um_serve(struct um_conn *c)
++{
++	bool did = false;
++	if (c->state == 1) {
++		int e = 0, l = sizeof(e);
++		if (sock_isconnected(c->so)) {
++			c->state = 2;
++			c->synack = true;
++			return true;
++		}
++		if ((sock_getsockopt(c->so, SOL_SOCKET, SO_ERROR, &e, &l) == 0 && e != 0) || mach_absolute_time() > c->until) {
++			um.refused++;
++			c->state = 3;
++			return true;
++		}
++	}
++	while (c->state == 2 && c->count != 0) {
++		struct iovec iov = { .iov_base = c->in + c->head, .iov_len = MIN(c->count, UM_WINDOW - c->head) };
++		struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
++		size_t n = 0;
++		errno_t e = sock_send(c->so, &msg, MSG_DONTWAIT, &n);
++		if (e != 0 && e != EWOULDBLOCK) {
++			c->state = 3;
++			return true;
++		}
++		if (e != 0 || n == 0) {
++			break;
++		}
++		c->head = (c->head + (uint32_t)n) % UM_WINDOW;
++		c->count -= (uint32_t)n;
++		c->got += (uint32_t)n;
++		did = true;
++	}
++	return did;
++}
++
++/* the next thing to tell the PC, if any */
++static bool
++um_send(void)
++{
++	uint8_t *b = (uint8_t *)(ud.dma + UD_MTX);
++	if (ud.mtx_busy) {
++		return false;
++	}
++	if (ud.mtx_zero) {
++		um_start(0);
++		return true;
++	}
++	if (um.hello) {
++		um.hello = false;
++		be32w(b, 0);
++		be32w(b + 4, 20);
++		be32w(b + 8, um.version);
++		be32w(b + 12, 0);
++		be32w(b + 16, 0);
++		um_start(20);
++		return true;
++	}
++	for (uint32_t i = 0; i < UM_CONNS; i++) {
++		struct um_conn *c = &um.c[(um.next + i) % UM_CONNS];
++		if (c->state < 2) {
++			continue;
++		}
++		if (c->state == 3) {
++			um_tcp(c, UM_RST, 0);
++			um_free(c);
++			return true;
++		}
++		if (c->synack) {
++			c->synack = false;
++			um_tcp(c, UM_SYN | UM_ACK, 0);
++			return true;
++		}
++		uint32_t way = c->seq - c->seen, room = way < c->window ? c->window - way : 0;
++		size_t n = 0;
++		if (room != 0) {
++			struct iovec iov = { .iov_base = b + (um.version < 2 ? 28 : 36), .iov_len = MIN(room, UM_MAX) };
++			struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
++			errno_t e = sock_receive(c->so, &msg, MSG_DONTWAIT, &n);
++			if (e == 0 && n == 0) {                 /* the service hung up */
++				um_tcp(c, UM_RST, 0);
++				um_free(c);
++				return true;
++			}
++			if (e != 0 && e != EWOULDBLOCK) {
++				c->state = 3;
++				n = 0;
++			} else if (e != 0) {
++				n = 0;
++			}
++		}
++		if (n != 0 || (c->state == 2 && c->got != c->told)) {
++			um.next = (um.next + i + 1) % UM_CONNS;
++			um_tcp(c, UM_ACK, (uint32_t)n);
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++um_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	uint32_t gen = 0, quiet = 0;
++	um.buf = kalloc_data(UM_BUF, Z_WAITOK);
++	for (;;) {
++		bool did = false, any = false;
++		if (gen != ud.gen) {                            /* a new start on the bus */
++			gen = ud.gen;
++			for (int i = 0; i < UM_CONNS; i++) {
++				um_free(&um.c[i]);
++			}
++			um.have = 0;
++			um.version = 0;
++			um.hello = false;
++		}
++		if (ud.configured && ud.iphone && um.buf != NULL) {
++			if (ud.mrx_ready) {
++				um_receive((const uint8_t *)(ud.dma + UD_MRX), ud.mrx_len);
++				lck_mtx_lock(ud.lock);
++				if (gen == ud.gen && ud.configured) {
++					ud.mrx_ready = false;
++					ud_start_trb(EP_MRX, UD_TRB_MRX, UD_MRX, UD_MRX_SIZE, TRBCTL_NORMAL);
++				}
++				lck_mtx_unlock(ud.lock);
++				did = true;
++			}
++			for (int i = 0; i < UM_CONNS; i++) {
++				if (um.c[i].state != 0) {
++					any = true;
++					did |= um_serve(&um.c[i]);
++				}
++			}
++			if (um.version != 0) {
++				did |= um_send();
++			}
++		}
++		if (did) {
++			quiet = 0;
++			continue;
++		}
++		quiet++;
++		(void)assert_wait_deadline(&um, THREAD_UNINT, sa_in_ms(!ud.iphone ? 200 : any && quiet < 1000 ? 1 : 10));
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++/*
++ * A new USB identity is a new network adapter for the PC, without an address, and giving it one takes an
++ * administrator. So answer its DHCP question: 192.168.7.1 is yours, no router, no name server.
++ */
++static void
++ud_dhcp_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	static uint8_t q[1024], a[300];
++	socket_t so = NULL;
++	struct sockaddr_in me, to;
++	int one = 1;
++	unsigned idx = ifnet_index(ud.ifp);
++	bzero(&me, sizeof(me));
++	me.sin_len = sizeof(me);
++	me.sin_family = AF_INET;
++	me.sin_port = htons(67);
++	to = me;
++	to.sin_port = htons(68);
++	to.sin_addr.s_addr = htonl(INADDR_BROADCAST);
++	ud_sleep_ms(5000);
++	errno_t e = sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &so);
++	if (e == 0) {
++		(void)sock_setsockopt(so, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
++		(void)sock_setsockopt(so, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
++		e = sock_setsockopt(so, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof(idx));
++		e = e ? e : sock_bind(so, (struct sockaddr *)&me);
++	}
++	printf("SWEET USB: address service for the PC: error %d\n", e);
++	while (e == 0) {
++		struct iovec iov = { .iov_base = q, .iov_len = sizeof(q) };
++		struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
++		size_t n = 0;
++		uint8_t type = 0;
++		uint32_t want = 0;
++		if (sock_receive(so, &msg, 0, &n) != 0) {
++			ud_sleep_ms(1000);
++			continue;
++		}
++		if (n < 241 || q[0] != 1 || q[2] != 6 || be32r(q + 236) != 0x63825363) {
++			continue;
++		}
++		for (size_t i = 240; i + 2 <= n && q[i] != 255;) {
++			if (q[i] == 0) {
++				i++;
++				continue;
++			}
++			size_t l = q[i + 1];
++			if (i + 2 + l > n) {
++				break;
++			}
++			if (q[i] == 53 && l == 1) {
++				type = q[i + 2];
++			} else if (q[i] == 50 && l == 4) {
++				want = be32r(q + i + 2);
++			}
++			i += 2 + l;
++		}
++		if (type != 1 && type != 3) {
++			continue;
++		}
++		want = want ? want : be32r(q + 12);
++		bool no = type == 3 && want != 0xc0a80701;
++		static const uint8_t opt[] = { 53, 1, 0, 54, 4, 192, 168, 7, 2, 51, 4, 0, 1, 0x51, 0x80, 1, 4, 255, 255, 255, 0, 255 };
++		bzero(a, sizeof(a));
++		memcpy(a, q, 12);                               /* type of address, its number for this question */
++		a[0] = 2;
++		a[3] = 0;
++		memcpy(a + 28, q + 28, 16);
++		be32w(a + 236, 0x63825363);
++		memcpy(a + 240, opt, sizeof(opt));
++		a[242] = no ? 6 : type == 1 ? 2 : 5;
++		if (no) {
++			a[249] = 255;                           /* no lease */
++		} else {
++			be32w(a + 16, 0xc0a80701);
++			be32w(a + 20, 0xc0a80702);
++		}
++		struct iovec aiov = { .iov_base = a, .iov_len = sizeof(a) };
++		struct msghdr amsg = { .msg_name = &to, .msg_namelen = sizeof(to), .msg_iov = &aiov, .msg_iovlen = 1 };
++		size_t sent = 0;
++		e = sock_send(so, &amsg, 0, &sent);
++		printf("SWEET USB: the PC asks for an address (%u): answer %u, error %d\n", type, a[242], e);
++		e = 0;
++	}
++}
++
++/* "usb iphone SERIAL", "usb plain", "usb keep", "usb": from the PC or at a start from UM_FILE (the serial number first,
++ * then perhaps the word keep) */
++static void
++um_command(const char *c, char *out, size_t n)
++{
++	if (strncmp(c, "iphone ", 7) == 0) {
++		const char *p = c + 7;
++		size_t k = 0;
++		while (k + 1 < sizeof(ud.serial) && ((p[k] >= '0' && p[k] <= '9') || (p[k] >= 'a' && p[k] <= 'z') ||
++		    (p[k] >= 'A' && p[k] <= 'Z') || p[k] == '-')) {
++			k++;
++		}
++		if (k < 8) {
++			snprintf(out, n, "no serial number");
++			return;
++		}
++		bzero(ud.serial, sizeof(ud.serial));
++		memcpy(ud.serial, p, k);
++		ud.keep = strncmp(p + k, " keep", 5) == 0;
++		ud.want = 1;
++		snprintf(out, n, "ok: an iPhone in a second%s", ud.keep ? "" : "; back to plain if the network does not answer");
++	} else if (strncmp(c, "plain", 5) == 0) {
++		ud.want = 0;
++		snprintf(out, n, "ok");
++	} else {
++		uint32_t open = 0;
++		if (strncmp(c, "keep", 4) == 0) {
++			ud.keep = true;
++		}
++		for (int i = 0; i < UM_CONNS; i++) {
++			open += um.c[i].state != 0;
++		}
++		snprintf(out, n, "%s%s, %s; mux version %u, %u connections open, %u made, %u refused, %u errors, %llu bytes in, %llu out",
++		    ud.iphone ? "iPhone" : "plain", ud.keep ? " (kept)" : "", ud.configured ? "configured" : "not configured", um.version,
++		    open, um.opened, um.refused, um.bad, um.in, um.out);
++	}
++}
++
+ static void
+ ud_event(uint32_t ev)
+ {
+@@ -955,7 +1557,7 @@
+ 	unsigned type = (ev >> 6) & 0xf;
+ 	unsigned status = (ev >> 12) & 0xf;
+ 
+-	if (type == 1 && ep < 6) {      /* XferComplete */
++	if (type == 1 && ep < 8) {      /* XferComplete */
+ 		if (ep > 1 && !ud.configured) {
+ 			return;                 /* from before the reset */
+ 		}
+@@ -973,6 +1575,20 @@
+ 		ud.tx_busy = false;
+ 		ud_tx_kick_locked();
+ 		lck_mtx_unlock(ud.lock);
++		return;
++	}
++	if (ep == EP_MRX && type == 1) {
++		volatile uint32_t *t = (volatile uint32_t *)(ud.dma + UD_TRB_MRX);
++		ud_sync(UD_TRB_MRX, 16);
++		ud.mrx_len = UD_MRX_SIZE - (t[2] & 0xffffff);
++		ud_sync(UD_MRX, UD_MRX_SIZE);
++		ud.mrx_ready = true;
++		thread_wakeup((event_t)&um);
++		return;
++	}
++	if (ep == EP_MTX && type == 1) {
++		ud.mtx_busy = false;
++		thread_wakeup((event_t)&um);
+ 		return;
+ 	}
+ 	if (ep == EP_INT && type == 1) {
+@@ -1017,11 +1633,59 @@
+ 	}
+ }
+ 
++/* 0352: off the bus for a second, and back as the other device */
++static bool ud_hw_start(void);
++extern boolean_t PEGetModelName(char *name, int maxLength);     /* IOPlatformExpert.cpp */
++static void
++ud_switch(void)
++{
++	bool iphone = ud.want != 0;
++	int i;
++	printf("SWEET USB: now %s\n", iphone ? "an iPhone" : "the plain device");
++	ud_unconfigure();
++	ud_end_transfer(0);
++	ud_end_transfer(1);
++	dwc_wr(DCTL, dwc_rd(DCTL) & ~DCTL_RUN_STOP);
++	for (i = 0; i < 100 && !(dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
++		dwc_wr(GEVNTCOUNT, dwc_rd(GEVNTCOUNT) & 0xffff);
++		ud_sleep_ms(1);
++	}
++	for (uint64_t back = sa_in_ms(1500); mach_absolute_time() < back;) {   /* others may wake this channel */
++		ud_sleep_ms(50);
++	}
++	if (iphone) {                                   /* its version is the model's: "iPhone10,3" is 10.03 */
++		char model[32] = { 0 };
++		uint32_t v[2] = { 0, 0 }, k = 0;
++		(void)PEGetModelName(model, sizeof(model) - 1);
++		for (const char *c = model; *c != 0 && k < 2; c++) {
++			if (*c >= '0' && *c <= '9') {
++				v[k] = v[k] * 10 + (uint32_t)(*c - '0');
++			} else if (*c == ',') {
++				k++;
++			}
++		}
++		ud_ip_dev_desc[12] = (uint8_t)((v[1] / 10 % 10) << 4 | v[1] % 10);
++		ud_ip_dev_desc[13] = (uint8_t)((v[0] / 10 % 10) << 4 | v[0] % 10);
++	}
++	bzero(ud.running, sizeof(ud.running));
++	ud.iphone = iphone;
++	ud.seen = false;
++	ud.until = sa_in_ms(UM_TRY_MS);
++	(void)ud_hw_start();
++}
++
+ static void
+ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	uint32_t ticks = 0;
+ 	for (;;) {
++		if (ud.iphone && !ud.keep && !ud.seen && mach_absolute_time() > ud.until) {
++			printf("SWEET USB: nobody came over the network\n");
++			ud.want = 0;
++		}
++		if (ud.iphone != (ud.want != 0)) {
++			ud_switch();
++		}
+ 		uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
+ 		if (count) {
+ 			ud_sync(UD_EVT, UD_EVT_SIZE);
+@@ -5278,6 +5942,9 @@
+ 			vc_vol = (unsigned)(c[10] - '0');
+ 		}
+ 		snprintf(out, n, "step %u of %u; the ADSP has %u, its answer 0x%x", vc_vol, vt.steps, vc_vol_set, vc_vol_status);
++	} else if (strcmp(c, "diag clear") == 0) {      /* 0352: room for the ADSP's messages from here on */
++		dg_len = 0;
++		snprintf(out, n, "ok");
+ 	} else if (strcmp(c, "call table") == 0) {      /* 0351: read the file again */
+ 		vt_load(out, n);
+ 	} else if (strncmp(c, "call raw", 8) == 0) {    /* 0351: "call raw SERVICE OPCODE BYTES" (hex) while a call's sound is on */
+@@ -5499,6 +6166,19 @@
+ 	kfree_data(b, CHUNK);
+ 	vt_load(out, sizeof(out));                      /* 0351 */
+ 	printf("SWEET CALL: %s\n", out);
++	{                                               /* 0352: "SERIAL" or "SERIAL keep" */
++		static char line[80] = "iphone ";
++		vnode_t vp = NULLVP;
++		off_t size = 0;
++		if (vnode_open(UM_FILE, FREAD, 0, 0, &vp, ctx) == 0) {
++			(void)vnode_size(vp, &size, ctx);
++			if (size > 0 && size < 64 && adsp_card_read(vp, (uint8_t *)line + 7, (uint32_t)size, 0) == 0) {
++				um_command(line, out, sizeof(out));
++				printf("SWEET USB: from the file: %s\n", out);
++			}
++			vnode_close(vp, FREAD, ctx);
++		}
++	}
+ 	if (why == NULL && (adsp.state != 1 || adsp.bytes != total)) {
+ 		why = "incomplete";
+ 	}
+@@ -5604,12 +6284,15 @@
+ 		} else if (memcmp(buf, "SCMD", 4) == 0) {
+ 			buf[got] = 0;
+ 			memcpy(reply, "SCMA", 4);
+-			if (adsp_card && strncmp((const char *)buf + 4, "gpu", 3) != 0) {
++			ud.seen = true;                         /* 0352 */
++			if (strncmp((const char *)buf + 4, "usb", 3) == 0) {    /* 0352; not logged: it names the phone */
++				um_command((const char *)buf + 4 + (buf[7] == ' ' ? 4 : 3), reply + 4, sizeof(reply) - 4);
++			} else if (adsp_card && strncmp((const char *)buf + 4, "gpu", 3) != 0) {
+ 				snprintf(reply + 4, sizeof(reply) - 4, "busy: the ADSP is being started from the card");
+ 			} else {
+ 				adsp_cmd((const char *)buf + 4, reply + 4, sizeof(reply) - 4);
+ 			}
+-			if (strncmp((const char *)buf + 4, "gpu fread ", 10) != 0 && strncmp((const char *)buf + 4, "gpu snapread ", 13) != 0) {
++			if (strncmp((const char *)buf + 4, "usb", 3) != 0 && strncmp((const char *)buf + 4, "gpu fread ", 10) != 0 && strncmp((const char *)buf + 4, "gpu snapread ", 13) != 0) {
+ 				printf("SWEET ADSP: %s -> %s\n", (const char *)buf + 4, reply + 4);
+ 			}
+ 			rlen = 4 + strlen(reply + 4);
+@@ -5720,28 +6403,9 @@
+ 	}
+ }
+ 
+-static void
+-sweet_usb_gadget_start(vm_offset_t dwc)
+-{
+-	thread_t thread;
+-
+-	ud.dwc = dwc;
+-	int ncm = 1;
+-	PE_parse_boot_argn("sweetusbncm", &ncm, sizeof(ncm));
+-	ud_ncm = ncm != 0;
+-	printf("SWEET USB: function %s\n", ud_ncm ? "CDC-NCM" : "CDC-ECM");
+-	if (kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, SWEET_DMA_MAX_PN, 0,
+-	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-		printf("SWEET USB: no DMA memory\n");
+-		return;
+-	}
+-	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)ud.dma);
+-	if (!pn) {
+-		return;
+-	}
+-	ud.dma_pa = ptoa_64(pn);
+-	ud_if_create();
+-
++static bool
++ud_hw_start(void)
++{
+ 	/* Device controller soft reset (PHY and global setup stay as ABL left them). */
+ 	dwc_wr(DCTL, DCTL_CSFTRST);
+ 	int i;
+@@ -5751,9 +6415,13 @@
+ 	printf("SWEET USB: soft reset %s after %d ms, GCTL 0x%08x DCFG 0x%08x\n",
+ 	    (dwc_rd(DCTL) & DCTL_CSFTRST) ? "STUCK" : "done", i, dwc_rd(GCTL), dwc_rd(DCFG));
+ 	if (dwc_rd(DCTL) & DCTL_CSFTRST) {
+-		return;
+-	}
+-
++		return false;
++	}
++
++	for (i = 0; i < 5; i++) {                       /* 0352: room for each IN endpoint: words, start */
++		uint32_t f = dwc_rd(0xc300 + 4 * (uint32_t)i);
++		printf("SWEET USB: send buffer %d: %u words at %u\n", i, f & 0xffff, f >> 16);
++	}
+ 	dwc_wr(GEVNTADRLO, (uint32_t)(ud.dma_pa + UD_EVT));
+ 	dwc_wr(GEVNTADRHI, (uint32_t)((ud.dma_pa + UD_EVT) >> 32));
+ 	dwc_wr(GEVNTSIZ, (1u << 31) | UD_EVT_SIZE);     /* interrupt masked: polled */
+@@ -5773,7 +6441,7 @@
+ 	    ud_epcmd(1, DEPCMD_SETEPCONFIG, (0u << 1) | (512u << 3), (1u << 8) | (1u << 10) | (1u << 25), 0) ||
+ 	    ud_epcmd(1, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) {
+ 		printf("SWEET USB: endpoint 0 setup failed\n");
+-		return;
++		return false;
+ 	}
+ 	dwc_wr(DALEPENA, 0x3);
+ 	ud_start_setup();
+@@ -5795,6 +6463,34 @@
+ 		delay(1000);
+ 	}
+ 	printf("SWEET USB: running (DSTS 0x%08x after %d ms), DMA at 0x%llx\n", dwc_rd(DSTS), i, ud.dma_pa);
++	return true;
++}
++
++static void
++sweet_usb_gadget_start(vm_offset_t dwc)
++{
++	thread_t thread;
++
++	ud.dwc = dwc;
++	int ncm = 1;
++	PE_parse_boot_argn("sweetusbncm", &ncm, sizeof(ncm));
++	ud_ncm = ncm != 0;
++	printf("SWEET USB: function %s\n", ud_ncm ? "CDC-NCM" : "CDC-ECM");
++	if (kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, SWEET_DMA_MAX_PN, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("SWEET USB: no DMA memory\n");
++		return;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)ud.dma);
++	if (!pn) {
++		return;
++	}
++	ud.dma_pa = ptoa_64(pn);
++	ud_if_create();
++
++	if (!ud_hw_start()) {
++		return;
++	}
+ 	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+@@ -5803,6 +6499,12 @@
+ 	if (kernel_thread_start(adsp_card_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	if (ud.lock != NULL && kernel_thread_start(um_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++	if (ud.ifp != NULL && kernel_thread_start(ud_dhcp_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ 	if (ud.ifp != NULL && kernel_thread_start(ud_fw_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}

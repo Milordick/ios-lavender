@@ -1,0 +1,68 @@
+diff --git a/bsd/dev/redwood_apple80211.c b/bsd/dev/redwood_apple80211.c
+--- a/bsd/dev/redwood_apple80211.c
++++ b/bsd/dev/redwood_apple80211.c
+@@ -44,6 +44,8 @@
+ #include <sys/sockio.h>
+ #include <sys/systm.h>
+ 
++extern int sweet_dt_words(const char *path, const char *prop, uint32_t *out, uint32_t count);      /* SweetBaseband.cpp (0355) */
++
+ #define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req) */
+ #define SIOCGA80211             0xc02869c9u     /* _IOWR('i', 201, struct apple80211req) */
+ 
+@@ -318,6 +320,19 @@
+ 		}
+ 		return give(request, bits, sizeof(bits));
+ 	}
++	case 106: {
++		/*
++		 * 0355, RSSI_BOUNDS: the weakest and the strongest signal, and the weakest iOS may join by itself, in
++		 * dBm; three words "rssi-bounds" in the device tree's wlan node. Without an answer wifid keeps +7 as
++		 * the last one, which no signal reaches: it never joins a known network by itself.
++		 */
++		uint32_t answer[4] = { 1 };
++
++		if (!sweet_dt_words("IODeviceTree:/arm-io/wlan", "rssi-bounds", &answer[1], 3)) {
++			return EOPNOTSUPP;
++		}
++		return give(request, answer, sizeof(answer));
++	}
+ 	case 19: {                              /* the radio's power: one radio. Until the driver is up it counts as on: it */
+ 		struct {                        /* is being brought up, and iOS asks this once, early */
+ 			uint32_t version, radios, state[4];
+diff --git a/iokit/Kernel/arm/SweetBaseband.cpp b/iokit/Kernel/arm/SweetBaseband.cpp
+--- a/iokit/Kernel/arm/SweetBaseband.cpp
++++ b/iokit/Kernel/arm/SweetBaseband.cpp
+@@ -28,6 +28,7 @@
+ void sweet_baseband_publish(void);
+ int sweet_dt_lists(const char *path, const char *prop, const char *name);
+ int sweet_dt_string(const char *path, const char *prop, char *out, uint32_t room);
++int sweet_dt_words(const char *path, const char *prop, uint32_t *out, uint32_t count);
+ }
+ 
+ /* is this name in a device tree property that is a list of strings */
+@@ -71,6 +72,24 @@
+ 	return ok;
+ }
+ 
++/* 0355: a device tree property that is this many 32-bit words; 0 if there is none or its size differs */
++int
++sweet_dt_words(const char *path, const char *prop, uint32_t *out, uint32_t count)
++{
++	IORegistryEntry *e = IORegistryEntry::fromPath(path);
++	int ok = 0;
++	if (e == NULL) {
++		return 0;
++	}
++	OSData *d = OSDynamicCast(OSData, e->getProperty(prop));
++	if (d != NULL && d->getLength() == count * sizeof(*out)) {
++		memcpy(out, d->getBytesNoCopy(), d->getLength());
++		ok = 1;
++	}
++	e->release();
++	return ok;
++}
++
+ extern "C" int sweet_call_sound(uint32_t flags, const char *name);        /* 0346: bsd/dev/sweet_usb.c */
+ 
+ class SweetBaseband : public IOService {

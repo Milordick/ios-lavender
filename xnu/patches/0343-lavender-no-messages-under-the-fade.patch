@@ -1,0 +1,19 @@
+lavender: no kernel messages under the fading screen
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1302,6 +1302,14 @@
+ 			fConsolePaused = true;
+ 			if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
+ 				sweet_console_muted = 1;
++				/*
++				 * The window server draws from here on, into other memory. When the display goes
++				 * off, the fade starts from this one: black, not the kernel's messages.
++				 */
++				volatile uint64_t *px = (volatile uint64_t *)fPixels;     /* not bzero: uncached */
++				for (size_t i = 0; i < (size_t)fRowBytes * fHeight / 8; i++) {
++					px[i] = 0;
++				}
+ 			}
+ 		}
+ 		return;

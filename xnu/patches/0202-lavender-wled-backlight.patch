@@ -1,0 +1,710 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0202: LCD backlight through the PM660L WLED (sweetwled=1), IODisplayParameters for CoreBrightness; PM660L flash LED torch (sweettorch=1, =2 boot self-test); stand-in AppleH10CamIn for the flashlight (sweetcam=1)
+
+---
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 7928f98..7b85726 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -115,6 +115,7 @@ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/sweet_wlan.c			standard
++bsd/dev/lavender_wled.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/lavender_wled.c b/bsd/dev/lavender_wled.c
+new file mode 100644
+index 0000000..3da7e2b
+--- /dev/null
++++ b/bsd/dev/lavender_wled.c
+@@ -0,0 +1,306 @@
++/*
++ * lavender: LCD backlight through the PM660L WLED (SPMI slave 3, control
++ * 0xd800, sink 0xd900, strings 0 and 1, 12-bit level, as in the stock DT
++ * "qcom,qpnp-wled" node). The bootloader leaves the WLED enabled at its boot
++ * level; this file only changes the per-string brightness and latches it.
++ *
++ * Writes are limited to the sink's brightness registers (0x57/0x58 + 0x10 * n)
++ * and its sync register (0x47), only with boot-arg sweetwled=1, and only if
++ * the apps EE owns the sink peripheral. Everything else is read only.
++ *
++ * SPMI PMIC arbiter (SDM660): core 0x800f000 (ppid -> apid table at 0x800),
++ * config 0x800a000 (owner table at 0x700), per-apid channels every 0x8000 in
++ * chnls 0x8400000 (writes, EE 0) and obsrvr 0x9400000 (reads).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <IOKit/IOLocks.h>
++extern void IOSleep(unsigned int milliseconds);
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++int lavender_wled_init(void);
++int lavender_wled_set(uint32_t level);
++
++#define WL_CORE_PA      0x0800f000u
++#define WL_CNFG_PA      0x0800a000u
++#define WL_CHNLS_PA     0x08400000u
++#define WL_OBS_PA       0x09400000u
++#define WL_SID          3u
++#define WL_SINK         0xd9u           /* peripheral 0xd900 */
++#define WL_CTRL         0xd8u           /* peripheral 0xd800 */
++#define WL_SYNC         0x47u
++#define WL_BRIGHT(n)    (0x57u + 0x10u * (n))
++#define WL_MOD_EN(n)    (0x50u + 0x10u * (n))
++#define WL_STRINGS      2u
++#define WL_MAX          0xfffu
++
++struct wl_chan {
++	vm_offset_t obs, wr;
++	unsigned apid, owner;
++};
++
++static struct wl_chan wl_sink, wl_ctrl;
++static IOLock *wl_lock;
++static bool wl_ready, wl_tried;
++static uint32_t wl_level = ~0u, wl_sets;
++static struct wl_chan wl_flash;
++static bool fl_tried, fl_ready, fl_selftest, fl_on;
++
++int lavender_torch_set(uint32_t ma);
++void lavender_torch_selftest(void);
++
++static int
++wl_open(vm_offset_t core, vm_offset_t cnfg, unsigned periph, struct wl_chan *c)
++{
++	uint32_t ppid = (WL_SID << 8) | periph;
++	for (unsigned i = 0; i < 512; i++) {
++		uint32_t v = *(volatile uint32_t *)(core + 0x800 + 4 * i);
++		if (v && ((v >> 8) & 0xfff) == ppid) {
++			c->apid = i;
++			c->owner = *(volatile uint32_t *)(cnfg + 0x700 + 4 * i) & 7u;
++			c->obs = ml_io_map(WL_OBS_PA + 0x8000u * i, 0x1000);
++			c->wr = ml_io_map(WL_CHNLS_PA + 0x8000u * i, 0x1000);
++			return c->obs && c->wr ? 0 : ENOMEM;
++		}
++	}
++	return ENOENT;
++}
++
++static int
++wl_wait(vm_offset_t ch)
++{
++	for (unsigned i = 0; i < 1000; i++) {
++		uint32_t st = *(volatile uint32_t *)(ch + 0x08);
++		if (st & 1u) {
++			return (st & 0x0eu) ? EIO : 0;      /* failure, denied, dropped */
++		}
++		delay(1);
++	}
++	return ETIMEDOUT;
++}
++
++static int
++wl_read(struct wl_chan *c, unsigned reg, uint8_t *out)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(c->obs + 0x00) = (1u << 27) | ((reg & 0xffu) << 4);   /* EXT_READL, 1 byte */
++	__asm__ volatile ("dsb osh" ::: "memory");
++	int e = wl_wait(c->obs);
++	if (!e) {
++		*out = (uint8_t)*(volatile uint32_t *)(c->obs + 0x18);
++	}
++	return e;
++}
++
++static int wl_write1(struct wl_chan *c, unsigned reg, uint8_t val);
++static uint32_t wl_retries;
++
++/* boot 122: 1 of ~200 slider writes came back with an error status; retry */
++static int
++wl_write(struct wl_chan *c, unsigned reg, uint8_t val)
++{
++	int e = wl_write1(c, reg, val);
++	for (unsigned t = 0; e == EIO && t < 3; t++) {
++		wl_retries++;
++		delay(10);
++		e = wl_write1(c, reg, val);
++	}
++	return e;
++}
++
++static int
++wl_write1(struct wl_chan *c, unsigned reg, uint8_t val)
++{
++	*(volatile uint32_t *)(c->wr + 0x10) = val;                                  /* WDATA0 */
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(c->wr + 0x00) = (0u << 27) | ((reg & 0xffu) << 4);    /* EXT_WRITEL, 1 byte */
++	__asm__ volatile ("dsb osh" ::: "memory");
++	return wl_wait(c->wr);
++}
++
++int
++lavender_wled_init(void)
++{
++	if (wl_tried) {
++		return wl_ready ? 0 : -1;
++	}
++	wl_tried = true;
++	uint32_t on = 0;
++	(void)PE_parse_boot_argn("sweetwled", &on, sizeof(on));
++	vm_offset_t core = ml_io_map(WL_CORE_PA, 0x1000);
++	vm_offset_t cnfg = ml_io_map(WL_CNFG_PA, 0x1000);
++	wl_lock = IOLockAlloc();
++	if (!core || !cnfg || !wl_lock) {
++		printf("SWEET WLED: mapping failed\n");
++		return -1;
++	}
++	int e1 = wl_open(core, cnfg, WL_CTRL, &wl_ctrl);
++	int e2 = wl_open(core, cnfg, WL_SINK, &wl_sink);
++	printf("SWEET WLED: arb %#x, ctrl apid %u owner %u (%d), sink apid %u owner %u (%d), sweetwled=%u\n",
++	    *(volatile uint32_t *)core, wl_ctrl.apid, wl_ctrl.owner, e1, wl_sink.apid, wl_sink.owner, e2, on);
++	if (e1 || e2) {
++		return -1;
++	}
++	static const uint8_t creg[] = { 0x04, 0x05, 0x08, 0x46, 0x49, 0x4c, 0x4d, 0x4e };
++	static const uint8_t sreg[] = { 0x04, 0x05, 0x46, 0x47, 0x40, 0x41, 0x50, 0x52, 0x56, 0x57, 0x58,
++		                        0x60, 0x62, 0x66, 0x67, 0x68 };
++	uint8_t v[sizeof(sreg)];
++	int e = 0;
++	for (unsigned i = 0; i < sizeof(creg); i++) {
++		e |= wl_read(&wl_ctrl, creg[i], &v[i]);
++	}
++	printf("SWEET WLED: ctrl type %02x sub %02x st %02x en %02x | %02x %02x %02x %02x (read %d)\n",
++	    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], e);
++	e = 0;
++	for (unsigned i = 0; i < sizeof(sreg); i++) {
++		e |= wl_read(&wl_sink, sreg[i], &v[i]);
++	}
++	printf("SWEET WLED: sink type %02x sub %02x cur_sink %02x sync %02x | 40/41 %02x %02x | "
++	    "str0 en %02x fs %02x cabc %02x level %#x | str1 en %02x fs %02x cabc %02x level %#x (read %d)\n",
++	    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], (v[10] << 8) | v[9],
++	    v[11], v[12], v[13], (v[15] << 8) | v[14], e);
++	if (e || !on) {
++		return -1;
++	}
++	if (wl_sink.owner != 0) {
++		printf("SWEET WLED: sink not owned by the apps EE: read only\n");
++		return -1;
++	}
++	if ((v[10] & 0xf0) || (v[15] & 0xf0)) {
++		printf("SWEET WLED: brightness registers do not look 12-bit: read only\n");
++		return -1;
++	}
++	/* flashlight prep: dump the PM660L flash LED block (0xd300), reads only */
++	struct wl_chan fl;
++	if (wl_open(core, cnfg, 0xd3, &fl) == 0) {
++		for (unsigned row = 0; row < 0x80; row += 0x10) {
++			uint8_t b[16];
++			int fe = 0;
++			for (unsigned i = 0; i < 16; i++) {
++				fe |= wl_read(&fl, row + i, &b[i]);
++			}
++			printf("SWEET FLASH: apid %u owner %u %02x: %02x %02x %02x %02x %02x %02x %02x %02x "
++			    "%02x %02x %02x %02x %02x %02x %02x %02x (read %d)\n", fl.apid, fl.owner, row,
++			    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11],
++			    b[12], b[13], b[14], b[15], fe);
++		}
++	} else {
++		printf("SWEET FLASH: no channel for 0xd300\n");
++	}
++	if (fl_tried == false) {
++		fl_tried = true;
++		uint32_t t = 0;
++		(void)PE_parse_boot_argn("sweettorch", &t, sizeof(t));
++		if (t && wl_open(core, cnfg, 0xd3, &wl_flash) == 0 && wl_flash.owner == 0) {
++			uint8_t ty = 0, sub = 0;
++			if (!wl_read(&wl_flash, 0x04, &ty) && !wl_read(&wl_flash, 0x05, &sub) && ty == 0x18 && sub == 0x03) {
++				fl_ready = true;
++				printf("SWEET FLASH: torch control on (sweettorch=%u)\n", t);
++				if (t == 2) {
++					fl_selftest = true;
++				}
++			} else {
++				printf("SWEET FLASH: unexpected flash block type %02x/%02x: no torch\n", ty, sub);
++			}
++		}
++	}
++	wl_level = (v[10] << 8) | v[9];
++	wl_ready = true;
++	printf("SWEET WLED: brightness control on (boot level %#x)\n", wl_level);
++	return 0;
++}
++
++/* 0 (dark) .. 0xfff (full-scale current). Thread context. */
++int
++lavender_wled_set(uint32_t level)
++{
++	if (!wl_ready) {
++		return -1;
++	}
++	if (level > WL_MAX) {
++		level = WL_MAX;
++	}
++	IOLockLock(wl_lock);
++	int e = 0;
++	if (level != wl_level) {
++		for (unsigned n = 0; n < WL_STRINGS && !e; n++) {
++			e = wl_write(&wl_sink, WL_BRIGHT(n), (uint8_t)level) |
++			    wl_write(&wl_sink, WL_BRIGHT(n) + 1, (uint8_t)(level >> 8));
++		}
++		/* latch the new level on either edge of the string sync bits */
++		e = e ? e : (wl_write(&wl_sink, WL_SYNC, 0x00) | wl_write(&wl_sink, WL_SYNC, 0x03) |
++		    wl_write(&wl_sink, WL_SYNC, 0x00));
++		if (!e) {
++			wl_level = level;
++		}
++	}
++	uint8_t lo = 0, hi = 0;
++	bool log = wl_sets++ < 200 || e;
++	if (log) {
++		(void)wl_read(&wl_sink, WL_BRIGHT(0), &lo);
++		(void)wl_read(&wl_sink, WL_BRIGHT(0) + 1, &hi);
++	}
++	IOLockUnlock(wl_lock);
++	if (log) {
++		printf("SWEET WLED: level %#x: %s, reads back %#x (retries %u)\n", level, e ? "WRITE ERROR" : "ok", (hi << 8) | lo, wl_retries);
++	}
++	return e ? -1 : 0;
++}
++/*
++ * PM660L flash LED (SID 3, 0xd300; type 0x18, subtype 0x03: the 3-channel
++ * layout of upstream leds-qcom-flash). Torch on channel 0: safety timer off
++ * (0x40), target current (0x43, 12.5 mA steps with IRES 0x47 = 0 as at boot),
++ * software strobe (0x49 = 0x01, the boot value), module enable (0x46 bit 7),
++ * channel enable (0x4c bit 0). Writes stay inside 0x40-0x4c. 0 mA = off.
++ * The stock DT torch_0 runs 100 mA by default, 1000 mA at most; we cap at 200.
++ */
++int
++lavender_torch_set(uint32_t ma)
++{
++	if (!fl_ready) {
++		return -1;
++	}
++	if (ma > 200) {
++		ma = 200;
++	}
++	IOLockLock(wl_lock);
++	int e;
++	if (ma >= 13) {
++		uint8_t code = (uint8_t)(ma * 10 / 125 - 1);
++		e = wl_write(&wl_flash, 0x40, 0x00) | wl_write(&wl_flash, 0x43, code) |
++		    wl_write(&wl_flash, 0x49, 0x01) | wl_write(&wl_flash, 0x46, 0x80) |
++		    wl_write(&wl_flash, 0x4c, 0x01);
++		fl_on = e == 0;
++	} else {
++		e = wl_write(&wl_flash, 0x4c, 0x00) | wl_write(&wl_flash, 0x46, 0x00) |
++		    wl_write(&wl_flash, 0x40, 0x93);    /* the boot safety timer back */
++		fl_on = false;
++	}
++	uint8_t st = 0, en = 0, cur = 0;
++	(void)wl_read(&wl_flash, 0x08, &st);
++	(void)wl_read(&wl_flash, 0x4c, &en);
++	(void)wl_read(&wl_flash, 0x43, &cur);
++	IOLockUnlock(wl_lock);
++	printf("SWEET FLASH: torch %u mA: %s, status1 %02x en %02x itarget %02x\n",
++	    ma, e ? "WRITE ERROR" : "ok", st, en, cur);
++	return e ? -1 : 0;
++}
++
++/* sweettorch=2: 5 s of torch at 100 mA at boot, to check the LED by eye */
++void
++lavender_torch_selftest(void)
++{
++	if (!fl_selftest) {
++		return;
++	}
++	fl_selftest = false;
++	(void)lavender_torch_set(100);
++	IOSleep(5000);
++	(void)lavender_torch_set(0);
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetCamIn.cpp b/iokit/Kernel/arm/SweetCamIn.cpp
+new file mode 100644
+index 0000000..8237745
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetCamIn.cpp
+@@ -0,0 +1,158 @@
++/*
++ * lavender: a stand-in AppleH10CamIn for the flashlight (boot-arg sweetcam=1).
++ *
++ * The camera plugin (/System/Library/MediaCapture/H10ISP.mediacapture) finds the
++ * camera processor driver with an IOServiceMatched notification on the class
++ * AppleH10CamIn and talks to it through a user client. ISP firmware commands go
++ * through selector 10 (H10ISPDevice::ISP_SendCommand): scalars {user address,
++ * length, flags, timeout}; the driver reads the command from that address and
++ * writes the answer back in place. Command layout: u32 0, u16 opcode at 4,
++ * then arguments; torch: 0x603 EnableTorch {u32 channel @8, u32 level @12},
++ * 0x602 DisableTorch {u32 channel @8}, 0x605 SetTorchManualLevel {channel, level}.
++ *
++ * There is no camera here: every selector and command is logged and answered
++ * with success and zeros, and the torch commands drive the PM660L flash LED
++ * (bsd/dev/lavender_wled.c, needs sweettorch=1). What the plugin needs before it
++ * sends a torch command is found from these logs.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <pexpert/pexpert.h>
++
++extern "C" int lavender_torch_set(uint32_t ma);
++extern "C" void proc_selfname(char *buf, int size);
++extern "C" void sweet_camin_start(void);
++
++static uint32_t camin_logs;
++#define CAMIN_MAX_LOGS 600
++
++class AppleH10CamIn : public IOService {
++	OSDeclareDefaultStructors(AppleH10CamIn);
++};
++OSDefineMetaClassAndStructors(AppleH10CamIn, IOService);
++
++class AppleH10CamInUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(AppleH10CamInUserClient);
++public:
++	task_t fTask;
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++	void ispCommand(uint64_t addr, uint64_t len);
++};
++OSDefineMetaClassAndStructors(AppleH10CamInUserClient, IOUserClient);
++
++bool
++AppleH10CamInUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	IOLog("SWEET CAM: %s opens a user client, type %u\n", name, (unsigned)type);
++	fTask = owningTask;
++	return IOUserClient::initWithTask(owningTask, securityID, type);
++}
++
++IOReturn
++AppleH10CamInUserClient::clientClose(void)
++{
++	IOLog("SWEET CAM: user client closed\n");
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++AppleH10CamInUserClient::ispCommand(uint64_t addr, uint64_t len)
++{
++	uint8_t buf[256];
++	if (len < 8 || len > sizeof(buf)) {
++		if (camin_logs++ < CAMIN_MAX_LOGS) {
++			IOLog("SWEET CAM: ISP command of %llu bytes: not read\n", len);
++		}
++		return;
++	}
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)addr, len,
++	    kIODirectionOutIn, fTask);
++	if (md == NULL || md->prepare() != kIOReturnSuccess) {
++		IOLog("SWEET CAM: ISP command at %#llx: cannot map\n", addr);
++		OSSafeReleaseNULL(md);
++		return;
++	}
++	md->readBytes(0, buf, len);
++	uint16_t op = *(uint16_t *)(buf + 4);
++	uint32_t a0 = len >= 12 ? *(uint32_t *)(buf + 8) : 0;
++	uint32_t a1 = len >= 16 ? *(uint32_t *)(buf + 12) : 0;
++	uint32_t a2 = len >= 20 ? *(uint32_t *)(buf + 16) : 0;
++	switch (op) {
++	case 0x603:             /* EnableTorch(channel, level) */
++	case 0x605:             /* SetTorchManualLevel(channel, level) */
++		IOLog("SWEET CAM: torch op %#x channel %u level %u\n", op, a0, a1);
++		(void)lavender_torch_set(a1 ? 100 : 0);
++		break;
++	case 0x602:             /* DisableTorch(channel) */
++		IOLog("SWEET CAM: torch off, channel %u\n", a0);
++		(void)lavender_torch_set(0);
++		break;
++	default:
++		if (camin_logs++ < CAMIN_MAX_LOGS) {
++			IOLog("SWEET CAM: ISP op %#06x len %llu args %#x %#x %#x\n", op, len, a0, a1, a2);
++		}
++		break;
++	}
++	md->writeBytes(0, buf, len);     /* answered in place: status words stay 0 */
++	md->complete();
++	md->release();
++}
++
++IOReturn
++AppleH10CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	if (selector == 10 && args->scalarInputCount >= 2) {
++		ispCommand(args->scalarInput[0], args->scalarInput[1]);
++	} else if (camin_logs++ < CAMIN_MAX_LOGS) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET CAM: %s sel %u scalars in %u [%#llx %#llx %#llx] out %u, struct in %u out %u\n",
++		    name, selector, args->scalarInputCount,
++		    args->scalarInputCount > 0 ? args->scalarInput[0] : 0,
++		    args->scalarInputCount > 1 ? args->scalarInput[1] : 0,
++		    args->scalarInputCount > 2 ? args->scalarInput[2] : 0,
++		    args->scalarOutputCount, args->structureInputSize, args->structureOutputSize);
++	}
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = 0;
++	}
++	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
++		bzero(args->structureOutput, args->structureOutputSize);
++	}
++	return kIOReturnSuccess;
++}
++
++void
++sweet_camin_start(void)
++{
++	uint32_t on = 0;
++	(void)PE_parse_boot_argn("sweetcam", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	AppleH10CamIn *cam = OSTypeAlloc(AppleH10CamIn);
++	IOService *root = IOService::getResourceService();
++	if (cam == NULL || !cam->init() || root == NULL) {
++		OSSafeReleaseNULL(cam);
++		return;
++	}
++	cam->setProperty(kIOUserClientClassKey, "AppleH10CamInUserClient");
++	cam->setName("AppleH10CamIn");
++	if (cam->attach(root)) {
++		cam->registerService();
++		IOLog("SWEET CAM: AppleH10CamIn published (stand-in, torch only)\n");
++	}
++	cam->release();
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index f68aefd..178e335 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -42,6 +42,10 @@ extern "C" void (*sweet_console_show_hook)(void);
+ extern "C" void topaz_modem_init(void);
+ extern "C" void sweet_busy_init(void);              /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */             /* iokit/Kernel/arm/TopazModem.cpp (boot-arg modem=1) */
+ extern "C" int sweet_console_copy_dirty(void *dst);
++extern "C" int lavender_wled_init(void);             /* bsd/dev/lavender_wled.c (0202, boot-arg sweetwled=1) */
++extern "C" int lavender_wled_set(uint32_t level);    /* 0..0xfff */
++extern "C" void lavender_torch_selftest(void);
++extern "C" void sweet_camin_start(void);           /* iokit/Kernel/arm/SweetCamIn.cpp */
+ 
+ /*
+  * lavender (0165): Silver helpers. The loader keeps the four Silver cores
+@@ -224,6 +228,7 @@ public:
+ 	IOLock       *fBlLock;
+ 	uint32_t      fBlLevel;       /* panel DBV 1..0x7ff, kept while the display is off */
+ 	uint32_t      fBlSent;        /* last level sent to the panel */
++	bool          fWled;          /* lavender: backlight through the PM660L WLED (0202) */
+ 	thread_call_t fBlCall;        /* sends the latest level off backboardd's thread */
+ 	static void   blWork(thread_call_param_t p0, thread_call_param_t p1);
+ 	bool          dsiDcsLong(const uint8_t *payload, uint32_t len);
+@@ -264,8 +269,39 @@ class AppleARMBacklight : public IOService {
+ public:
+ 	AppleCLCD *fFB;
+ 	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	void publishParams(uint32_t nits);
+ };
+ 
++static OSDictionary *
++sweet_bl_param(uint32_t min, uint32_t max, uint32_t value)
++{
++	OSDictionary *d = OSDictionary::withCapacity(3);
++	const char *k[3] = { "min", "max", "value" };
++	uint32_t v[3] = { min, max, value };
++	for (unsigned i = 0; d != NULL && i < 3; i++) {
++		OSNumber *n = OSNumber::withNumber((unsigned long long)v[i], 32);
++		d->setObject(k[i], n);
++		OSSafeReleaseNULL(n);
++	}
++	return d;
++}
++
++void
++AppleARMBacklight::publishParams(uint32_t nits)
++{
++	OSDictionary *p = OSDictionary::withCapacity(2);
++	OSDictionary *b = sweet_bl_param(0, 0x7ff, (uint32_t)((nits * 0x7ffull) / SWEET_FB_MAX_NITS));
++	OSDictionary *m = sweet_bl_param(1000, SWEET_FB_MAX_NITS * 1000, nits * 1000);
++	if (p != NULL && b != NULL && m != NULL) {
++		p->setObject("brightness", b);
++		p->setObject("BrightnessMilliNits", m);
++		setProperty("IODisplayParameters", p);
++	}
++	OSSafeReleaseNULL(b);
++	OSSafeReleaseNULL(m);
++	OSSafeReleaseNULL(p);
++}
++
+ OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+ 
+ /*
+@@ -365,6 +401,9 @@ AppleCLCD::start(IOService *provider)
+ 		fDsi = (volatile uint8_t *)ml_io_map(0x05e94000, 0x1000);
+ 	} else {
+ 		IOLog("SWEET FB: no-mdp: copy into the boot framebuffer only\n");
++		fWled = lavender_wled_init() == 0;
++		lavender_torch_selftest();      /* sweettorch=2: 5 s of torch */
++		sweet_camin_start();            /* sweetcam=1: stand-in AppleH10CamIn for the flashlight */
+ 	}
+ 	fDsiBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, page_size, 0x00000000fffff000ull);
+@@ -373,8 +412,12 @@ AppleCLCD::start(IOService *provider)
+ 	fBlLevel = 0x133;                       /* panel init level (stock DT) */
+ 	fBlSent = ~0u;
+ 	fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
+-	if (fDsi != NULL) {
+-		IOLog("SWEET FB: DSI0 ctrl %#x, brightness via DCS 0x51\n", *(volatile uint32_t *)(fDsi + 0x004));
++	if (fDsi != NULL || fWled) {
++		if (fDsi != NULL) {
++			IOLog("SWEET FB: DSI0 ctrl %#x, brightness via DCS 0x51\n", *(volatile uint32_t *)(fDsi + 0x004));
++		} else {
++			IOLog("SWEET FB: brightness via the PM660L WLED\n");
++		}
+ 		setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
+ 		/*
+ 		 * Off unless sweetbl=1: with a backlight service CoreBrightness also
+@@ -389,6 +432,13 @@ AppleCLCD::start(IOService *provider)
+ 			bl->setProperty("backlight-control", true);
+ 			bl->setProperty("brightness-nits", (unsigned long long)200, 32);
+ 			bl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
++			/*
++			 * CoreBrightness (BCAppleBacklightBrtControl) reads the driver
++			 * parameters from IODisplayParameters: "brightness" and
++			 * "BrightnessMilliNits", each {min, max, value}; without them
++			 * "Unable to read properties from backlight service" (0202).
++			 */
++			bl->publishParams(200);
+ 			if (bl->attach(this)) {
+ 				bl->registerService();
+ 				IOLog("SWEET FB: AppleARMBacklight published\n");
+@@ -724,6 +774,13 @@ AppleCLCD::dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len)
+ void
+ AppleCLCD::setPanelOn(bool on)
+ {
++	if (fWled) {
++		if (!on) {
++			(void)lavender_wled_set(0);     /* LCD: backlight off; on restores the level */
++		}
++		IOLog("SWEET FB: panel display %s (WLED)\n", on ? "on" : "off");
++		return;
++	}
+ 	uint8_t hdr[4] = { (uint8_t)(on ? 0x29 : 0x28), 0, 0x05, 0x80 };
+ 	IOLockLock(fBlLock);
+ 	bool done = dsiSend(hdr, NULL, 0);
+@@ -734,6 +791,10 @@ AppleCLCD::setPanelOn(bool on)
+ void
+ AppleCLCD::setPanelLevel(uint32_t level)
+ {
++	if (fWled) {
++		(void)lavender_wled_set((level * 0xfffu) / 0x7ffu);   /* DBV 1..0x7ff -> WLED 12 bit */
++		return;
++	}
+ 	uint8_t cmd[3] = { 0x51, (uint8_t)(level >> 8), (uint8_t)level };   /* MSB first */
+ 	IOLockLock(fBlLock);
+ 	bool done = dsiDcsLong(cmd, sizeof(cmd));
+@@ -755,10 +816,16 @@ AppleCLCD::setProperties(OSObject *properties)
+ 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+ 	sweet_bl_log("iomfb", d);
+ 	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("IOMFBBrightnessLevel")) : NULL;
+-	if (n == NULL || fDsi == NULL) {
++	if (n == NULL || (fDsi == NULL && !fWled)) {
+ 		return kIOReturnUnsupported;
+ 	}
+ 	uint64_t v = n->unsigned64BitValue();
++	/* boot 123: CoreBrightness sets 0 once before the real level (a dark flash); skip it */
++	static bool sawLevel;
++	if (v == 0 && !sawLevel) {
++		return kIOReturnSuccess;
++	}
++	sawLevel = true;
+ 	setProperty("IOMFBBrightnessLevel", v, 32);
+ 	/* 0..SWEET_FB_MAX_NITS nits -> DBV 1..0x7ff */
+ 	uint64_t level = (v * 0x7ffull) / ((uint64_t)SWEET_FB_MAX_NITS << 16);
+@@ -800,7 +867,7 @@ static void
+ sweet_bl_log(const char *who, OSDictionary *d)
+ {
+ 	static uint32_t logs;
+-	if (d == NULL || logs >= 24) {
++	if (d == NULL || logs >= 300) {      /* 0202: room for slider tests */
+ 		return;
+ 	}
+ 	OSCollectionIterator *it = OSCollectionIterator::withCollection(d);
+@@ -808,7 +875,7 @@ sweet_bl_log(const char *who, OSDictionary *d)
+ 	while (it != NULL && (k = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL) {
+ 		OSObject *v = d->getObject(k);
+ 		OSNumber *n = OSDynamicCast(OSNumber, v);
+-		if (logs++ < 24) {
++		if (logs++ < 300) {
+ 			IOLog("SWEET BL: %s set %s = %s %llu\n", who, k->getCStringNoCopy(),
+ 			    v ? v->getMetaClass()->getClassName() : "null", n ? n->unsigned64BitValue() : 0);
+ 		}
+@@ -822,6 +889,28 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+ 	sweet_bl_log("backlight", d);
+ 	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("brightness-nits")) : NULL;
++	/* the IODisplayParameters way: "brightness" 0..0x7ff or "BrightnessMilliNits" (0202) */
++	OSNumber *dbv = d ? OSDynamicCast(OSNumber, d->getObject("brightness")) : NULL;
++	OSNumber *mn = d ? OSDynamicCast(OSNumber, d->getObject("BrightnessMilliNits")) : NULL;
++	OSNumber *conv = NULL;
++	/* boot 121: CoreBrightness first sets brightness-nits 0, then the real level: skip that one */
++	static bool sawLevel;
++	if (n != NULL && n->unsigned64BitValue() == 0 && !sawLevel) {
++		n = NULL;
++	}
++	if (dbv != NULL || mn != NULL || n != NULL) {
++		sawLevel = true;
++	}
++	if (n == NULL && (dbv != NULL || mn != NULL)) {
++		uint64_t nits = mn != NULL ? mn->unsigned64BitValue() / 1000 :
++		    (dbv->unsigned64BitValue() * SWEET_FB_MAX_NITS) / 0x7ff;
++		if (nits > SWEET_FB_MAX_NITS) {
++			nits = SWEET_FB_MAX_NITS;
++		}
++		conv = OSNumber::withNumber(nits, 32);
++		n = conv;
++		publishParams((uint32_t)nits);
++	}
+ 	if (n != NULL && fFB != NULL) {
+ 		OSDictionary *m = OSDictionary::withCapacity(1);
+ 		/* same 16.16 nits scale as IOMFBBrightnessLevel */
+@@ -836,6 +925,7 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 		m->release();
+ 		setProperty("brightness-nits", n);
+ 	}
++	OSSafeReleaseNULL(conv);
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -1378,7 +1468,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			}
+ 			uint32_t level = fFB->fBlLevel;
+ 			IOLockUnlock(fFB->fLock);
+-			if (changed && fFB->fDsi != NULL) {
++			if (changed && (fFB->fDsi != NULL || fFB->fWled)) {
+ 				if (off) {
+ 					fFB->setPanelOn(false);
+ 				} else {
+diff --git a/iokit/conf/files b/iokit/conf/files
+index 5f16440..9f20902 100644
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -163,3 +163,4 @@ iokit/Families/IONetworking/IONetworkUserClient.cpp		optional iokitcpp
+ iokit/Families/IONetworking/IOOutputQueue.cpp		optional iokitcpp
+ iokit/Families/IONetworking/IOPacketQueue.cpp		optional iokitcpp
+ iokit/Kernel/arm/SweetWlanController.cpp		optional iokitcpp
++iokit/Kernel/arm/SweetCamIn.cpp			optional iokitcpp

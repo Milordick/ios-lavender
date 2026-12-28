@@ -1,0 +1,299 @@
+lavender: the modem's services for programs, and the library that brings them to CommCenter
+
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -594,6 +594,7 @@
+  * other stderr switches (0212); 0 (no dyld env vars) for everyone else, which is
+  * what a failed call meant to dyld before. Other calls: ENOPOLICY, as before.
+  */
++extern int sweet_dt_lists(const char *path, const char *prop, const char *name);        /* SweetBaseband.cpp (0341) */
+ extern int sweet_stderr_wanted(const char *name);       /* bsd/kern/sys_generic.c (0212) */
+ 
+ static int
+@@ -653,6 +654,14 @@
+ 		answer = 1ULL << 8;
+ 		printf("SWEET AMFI: dyld policy %#llx for %s (os_log to stderr)\n", answer, name);
+ 	}
++	/*
++	 * 0341: programs the device tree names (/baseband, "sweet-inserted") take DYLD_INSERT_LIBRARIES and
++	 * what such a library interposes: at paths, path variables, interposing. It comes from their launchd job.
++	 */
++	if (sweet_dt_lists("IODeviceTree:/baseband", "sweet-inserted", name)) {
++		answer |= 1ULL << 0 | 1ULL << 1 | 1ULL << 6;
++		printf("SWEET AMFI: dyld policy %#llx for %s (inserted library)\n", answer, name);
++	}
+ 	return copyout(&answer, (user_addr_t)a.out, sizeof(answer));
+ }
+ 
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -166,3 +166,4 @@
+ iokit/Kernel/arm/SweetCamIn.cpp			optional iokitcpp
+ iokit/Kernel/arm/SweetGPU.cpp			optional iokitcpp
+ iokit/Kernel/arm/SweetAudio.cpp			optional iokitcpp
++iokit/Kernel/arm/SweetBaseband.cpp		optional iokitcpp
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetBaseband.cpp
+@@ -0,0 +1,210 @@
++/*
++ * 0341: the modem's QMI services for programs: the baseband library put into CommCenter (tools/ios/SweetBaseband.c)
++ * and root. The messages are raw QMI (no QMUX header); client = k << 8 | service, as in TopazModem.cpp.
++ *   0 send     scalar in {client}, struct in: the message; an empty one ends the client
++ *   1 receive  scalar in {number, offset, ms to wait}, scalar out {number, next number, client, total}, struct out: data
++ *              number ~0: only tells the next number
++ *   2 services struct out {service, instance, node, port} each
++ * Contents are never logged.
++ *
++ * And "AppleBaseband", the driver Apple's libTelephonyBaseband looks for: scalar methods by number (1 power, 6 power
++ * cycle, 3 the reset line, 0x16/0x17 manager state, 0x19/0x1a baseband state ...). Our modem is started and watched
++ * by TopazModem.cpp, so a value set is only kept for the matching question, and nothing here reaches the modem.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <sys/param.h>
++#include <sys/errno.h>
++
++extern "C" {
++int sweet_qmi_send(uint32_t client, const void *d, uint32_t len);
++uint32_t sweet_qmi_recv(uint32_t *seq, uint32_t off, uint32_t *next, uint32_t *client, uint32_t *total, void *out, uint32_t room);
++uint32_t sweet_qmi_services(uint32_t *out, uint32_t max);
++void sweet_qmi_wait(uint32_t seq, uint32_t ms);
++void proc_selfname(char *buf, int size);
++void sweet_baseband_publish(void);
++int sweet_dt_lists(const char *path, const char *prop, const char *name);
++}
++
++/* is this name in a device tree property that is a list of strings */
++int
++sweet_dt_lists(const char *path, const char *prop, const char *name)
++{
++	IORegistryEntry *e = IORegistryEntry::fromPath(path);
++	int found = 0;
++	if (e == NULL) {
++		return 0;
++	}
++	OSData *d = OSDynamicCast(OSData, e->getProperty(prop));
++	if (d != NULL && d->getLength() != 0) {
++		const char *p = (const char *)d->getBytesNoCopy();
++		uint32_t n = d->getLength(), i = 0;
++		while (i < n && !found) {
++			size_t l = strnlen(p + i, n - i);
++			found = i + l < n && l != 0 && strlen(name) == l && memcmp(p + i, name, l) == 0;
++			i += (uint32_t)l + 1;
++		}
++	}
++	e->release();
++	return found;
++}
++
++class SweetBaseband : public IOService {
++	OSDeclareDefaultStructors(SweetBaseband);
++};
++OSDefineMetaClassAndStructors(SweetBaseband, IOService);
++
++class SweetBasebandUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(SweetBasebandUserClient);
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(SweetBasebandUserClient, IOUserClient);
++
++bool
++SweetBasebandUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess &&
++	    !sweet_dt_lists("IODeviceTree:/baseband", "sweet-clients", name)) {
++		IOLog("SweetBaseband: %s: refused\n", name);
++		return false;
++	}
++	IOLog("SweetBaseband: %s opens the modem\n", name);
++	return IOUserClient::initWithTask(owningTask, securityID, type);
++}
++
++IOReturn
++SweetBasebandUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch *dispatch __unused, OSObject *target __unused, void *reference __unused)
++{
++	switch (selector) {
++	case 0: {
++		if (args->scalarInputCount != 1 || args->scalarInput[0] > 0xfff ||
++		    (args->structureInputSize != 0 && args->structureInput == NULL)) {
++			return kIOReturnBadArgument;
++		}
++		int e = sweet_qmi_send((uint32_t)args->scalarInput[0], args->structureInput, args->structureInputSize);
++		return e == 0 ? kIOReturnSuccess : e == EAGAIN ? kIOReturnNoSpace : e == ENXIO ? kIOReturnNotReady : kIOReturnBadArgument;
++	}
++	case 1: {
++		if (args->scalarInputCount != 3 || args->scalarOutputCount != 4 || args->structureOutput == NULL) {
++			return kIOReturnBadArgument;
++		}
++		uint32_t seq = (uint32_t)args->scalarInput[0], next = 0, client = 0, total = 0, n;
++		if (seq != ~0u && args->scalarInput[2] != 0) {
++			sweet_qmi_wait(seq, (uint32_t)MIN(args->scalarInput[2], 5000));
++		}
++		n = sweet_qmi_recv(&seq, (uint32_t)args->scalarInput[1], &next, &client, &total, args->structureOutput,
++		    args->structureOutputSize);
++		args->scalarOutput[0] = seq;
++		args->scalarOutput[1] = next;
++		args->scalarOutput[2] = client;
++		args->scalarOutput[3] = total;
++		args->structureOutputSize = n;
++		return kIOReturnSuccess;
++	}
++	case 2: {
++		if (args->structureOutput == NULL) {
++			return kIOReturnBadArgument;
++		}
++		args->structureOutputSize = 16 * sweet_qmi_services((uint32_t *)args->structureOutput, args->structureOutputSize / 16);
++		return kIOReturnSuccess;
++	}
++	default:
++		return kIOReturnUnsupported;
++	}
++}
++
++class AppleBaseband : public IOService {
++	OSDeclareDefaultStructors(AppleBaseband);
++};
++OSDefineMetaClassAndStructors(AppleBaseband, IOService);
++
++class SweetAppleBasebandUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(SweetAppleBasebandUserClient);
++	char fName[32];
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(SweetAppleBasebandUserClient, IOUserClient);
++
++bool
++SweetAppleBasebandUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	proc_selfname(fName, sizeof(fName));
++	return IOUserClient::initWithTask(owningTask, securityID, type);
++}
++
++IOReturn
++SweetAppleBasebandUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetAppleBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch *dispatch __unused, OSObject *target __unused, void *reference __unused)
++{
++	static uint64_t kept[64];
++	static uint32_t said[64];
++	if (selector >= 64) {
++		return kIOReturnUnsupported;
++	}
++	uint64_t in = args->scalarInputCount != 0 ? args->scalarInput[0] : 0;
++	if (args->scalarInputCount != 0) {
++		kept[selector] = in;
++	}
++	/* set 0x16 -> get 0x17, set 0x19 -> get 0x1a */
++	uint64_t out = selector == 0x17 || selector == 0x1a ? kept[selector - 1] : 0;
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = i == 0 ? out : 0;
++	}
++	if (said[selector] < 4) {
++		said[selector]++;
++		IOLog("AppleBaseband: %s calls %#x: in %u (%#llx), out %u (%#llx)\n", fName, selector, args->scalarInputCount, in,
++		    args->scalarOutputCount, out);
++	}
++	return kIOReturnSuccess;
++}
++
++static void
++baseband_publish(IOService *s, const char *name, const char *client)
++{
++	IOService *root = IOService::getResourceService();
++	if (s != NULL && root != NULL && s->init()) {
++		s->setProperty(kIOUserClientClassKey, client);
++		s->setName(name);
++		if (s->attach(root)) {
++			s->registerService();
++			IOLog("SweetBaseband: %s published\n", name);
++		}
++	}
++	OSSafeReleaseNULL(s);
++}
++
++void
++sweet_baseband_publish(void)
++{
++	baseband_publish(OSTypeAlloc(SweetBaseband), "SweetBaseband", "SweetBasebandUserClient");
++	baseband_publish(OSTypeAlloc(AppleBaseband), "AppleBaseband", "SweetAppleBasebandUserClient");
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -26,6 +26,7 @@
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <IOKit/IORegistryEntry.h>
+ #include <kern/thread.h>
++#include <kern/sched_prim.h>
+ #include <pexpert/pexpert.h>
+ #include <libkern/crc.h>
+ #include <sys/param.h>
+@@ -6478,6 +6479,23 @@
+ 	return n;
+ }
+ 
++extern "C" void sweet_baseband_publish(void);    /* 0341: SweetBaseband.cpp */
++
++/* 0341: until message number seq is there, or ms have passed */
++extern "C" void
++sweet_qmi_wait(uint32_t seq, uint32_t ms)
++{
++	if (qmx_lock == NULL) {
++		IOSleep(MIN(ms, 100u));
++		return;
++	}
++	assert_wait_timeout(&qmx_rx_n, THREAD_ABORTSAFE, ms, NSEC_PER_MSEC);
++	if (qmx_rx_n > seq) {
++		(void)clear_wait(current_thread(), THREAD_AWAKENED);
++	}
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
+ static void
+ qmx_store(uint32_t port, const uint8_t *d, uint32_t len)
+ {
+@@ -6496,6 +6514,7 @@
+ 	qmx_rx[i].port = port;
+ 	qmx_rx_n++;
+ 	IOSimpleLockUnlock(qmx_lock);
++	thread_wakeup(&qmx_rx_n);
+ 	if (old != NULL) {
+ 		IOFree(old, oldlen);
+ 	}
+@@ -6507,6 +6526,9 @@
+ {
+ 	if (qmx_lock == NULL) {
+ 		qmx_lock = IOSimpleLockAlloc();
++		if (qmx_lock != NULL) {
++			sweet_baseband_publish();
++		}
+ 		return;
+ 	}
+ 	while (qmx_tx_head != qmx_tx_tail) {

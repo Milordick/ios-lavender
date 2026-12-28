@@ -1,0 +1,870 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -198,6 +198,7 @@
+ bsd/net/net_str_id.c			optional networking
+ bsd/net/if_utun.c			optional networking
+ bsd/dev/sweet_pdp.c			optional networking
++bsd/dev/sweet_bt.c			optional networking
+ bsd/net/if_ipsec.c			optional ipsec
+ bsd/net/necp.c				optional necp
+ bsd/net/necp_client.c		optional necp
+diff --git a/bsd/dev/sweet_bt.c b/bsd/dev/sweet_bt.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_bt.c
+@@ -0,0 +1,803 @@
++/*
++ * 0363: the UART of the Bluetooth chip, and a kernel control socket for programs. bluetoothd's own serial transport reads and
++ * writes such a socket (BT_HCI_TRANSPORT=H4:POSIX:com.sweet.bluetooth in its job). Where the UART is, its interrupt, clocks, pins,
++ * speeds and supplies come from the device tree node /bluetooth. The chip's firmware is a program's business: it takes the port
++ * as it is ("raw"), starts the chip and leaves it in "HCI" mode, in which this file knows packets: the chip's sleep protocol
++ * (one byte between packets: fd wake up, fc awake, fe going to sleep) and commands of other makers stay here.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kern_control.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/kauth.h>
++#include <sys/socket.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size);
++extern int lavender_rpm_req(const char *what, uint32_t type, uint32_t id, const uint32_t *kv, uint32_t nkv);
++extern void (*volatile sweet_spi_handler)(uint32_t intid);
++bool sweet_bt_spi(uint32_t intid);
++void sweet_bt_init(void);
++
++extern int hz;          /* sys/kernel.h */
++
++#define BT_CTL          "com.sweet.bluetooth"
++#define OPT_POWER       1       /* root: 1 = clocks and pins on, the port is mine (raw) */
++#define OPT_SPEED       2       /* baud, one of the device tree's */
++#define OPT_FLOW        3       /* 1 = RTS/CTS by the hardware */
++#define OPT_MODE        4       /* 0 raw, 1 HCI */
++#define OPT_DRAIN       5       /* get: waits until all is sent */
++#define OPT_STATE       6       /* get: 8 counters */
++#define OPT_TERMIOS_GET 0x40487413
++#define OPT_TERMIOS_SET 0x80487414
++
++/* UART registers (data mover version 1.4) */
++#define U_MR1           0x00
++#define U_MR2           0x04
++#define U_SR            0x08    /* read; CSR written */
++#define U_CR            0x10
++#define U_ISR           0x14    /* read; IMR written */
++#define U_IPR           0x18
++#define U_TFWR          0x1c
++#define U_RFWR          0x20
++#define U_DMRX          0x34
++#define U_SNAP          0x38
++#define U_DMEN          0x3c
++#define U_NCF           0x40
++#define U_FIFO          0x70
++#define SR_RX_READY     1u
++#define SR_TX_READY     4u
++#define SR_TX_EMPTY     8u
++#define SR_OVERRUN      16u
++#define I_TXLEV         1u
++#define I_RXSTALE       8u
++#define I_RXLEV         16u
++#define I_TX_READY      128u
++#define FIFO_WORDS      64u
++
++static struct {
++	bool dt, on, raw, irq, op_done, flow;
++	uint32_t uart[2], spi, gicd_pa, gcc[5], pins[16], npins, speeds[40], nspeeds, rpm[32], nrpm;
++	volatile uint32_t *u, *gcc_va, *gicd;
++	lck_grp_t *grp;
++	lck_mtx_t *mtx;
++	kern_ctl_ref ctl;
++	uint32_t unit_raw, unit_hci;
++	/* a request for the thread */
++	volatile uint32_t op, op_arg;
++	int op_err;
++	/* to send: records {u16 length, u8 kind, bytes} */
++	uint8_t q[32768];
++	uint32_t qr, qw, qn;
++	/* what goes out now */
++	uint8_t tx[4300];
++	uint32_t txn, txp;
++	bool txgo;
++	/* the program's bytes until a packet is whole */
++	uint8_t as[4300];
++	uint32_t asn;
++	/* the chip's bytes until a packet is whole */
++	uint8_t rx[4300];
++	uint32_t rxn, snap;
++	/* sleep protocol */
++	bool awake, ack;
++	uint32_t tries;
++	uint64_t wake_at, idle_at;
++	volatile uint32_t kick;                         /* something new for the thread */
++	uint32_t n_irq, n_in, n_out, n_bad, n_drop, n_over, n_vendor, n_wake;
++} bt;
++#define K_RAW   0u
++#define K_HCI   1u
++#define K_BACK  2u      /* back to the program */
++
++#define R(o)    (bt.u[(o) / 4])
++#define W(o, v) do { bt.u[(o) / 4] = (v); __asm__ volatile ("dsb sy" ::: "memory"); } while (0)
++
++static uint64_t
++bt_in(uint32_t ms)
++{
++	uint64_t t;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &t);
++	return t;
++}
++
++/* from the interrupt: the thread does the work and switches it on again */
++bool
++sweet_bt_spi(uint32_t intid)
++{
++	if (bt.gicd == NULL || intid != bt.spi + 32) {
++		return false;
++	}
++	if (bt.on) {
++		W(U_ISR, 0);
++	} else {
++		bt.gicd[(0x180 + 4 * (intid / 32)) / 4] = 1u << (intid % 32);
++	}
++	bt.n_irq++;
++	bt.kick++;
++	thread_wakeup((event_t)&bt);
++	return true;
++}
++
++static uint32_t
++bt_words(DTEntry e, const char *name, uint32_t *out, uint32_t max)
++{
++	void const *p = NULL;
++	unsigned int n = 0;
++	if (SecureDTGetProperty(e, name, &p, &n) != kSuccess || n < 4 || n > max * 4) {
++		return 0;
++	}
++	memcpy(out, p, n & ~3u);
++	return n / 4;
++}
++
++/* the clock and the divider of a speed: {baud, CSR, CFG, M, N} of the device tree */
++static int
++bt_speed(uint32_t baud)
++{
++	for (uint32_t i = 0; i + 5 <= bt.nspeeds; i += 5) {
++		const uint32_t *s = &bt.speeds[i];
++		if (s[0] != baud) {
++			continue;
++		}
++		volatile uint32_t *g = bt.gcc_va + bt.gcc[2] / 4;
++		g[1] = s[2];
++		g[2] = s[3];
++		g[3] = s[3] ? ~(s[4] - s[3]) & 0xffff : 0;
++		g[4] = s[3] ? ~s[4] & 0xffff : 0;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		g[0] |= 1;
++		for (int k = 0; k < 500 && (g[0] & 1); k++) {
++			delay(1);
++		}
++		if (g[0] & 1) {
++			printf("SWEET BT: the clock did not take %u baud\n", baud);
++			return EIO;
++		}
++		uint32_t mr1 = R(U_MR1);
++		W(U_ISR, 0);
++		W(U_SR, s[1]);
++		W(U_IPR, (31u & 0x1f) | ((31u << 2) & 0xffffff80u));
++		W(U_CR, 1u << 4);                       /* receiver, transmitter, errors reset */
++		W(U_CR, 2u << 4);
++		W(U_CR, 3u << 4);
++		W(U_CR, 4u << 4);
++		W(U_DMEN, 0);
++		W(U_RFWR, FIFO_WORDS / 2);
++		W(U_TFWR, 10);
++		W(U_MR1, mr1);
++		W(U_MR2, 0x34);                         /* 8 bits, no parity, 1 stop */
++		W(U_CR, 5);                             /* both on */
++		W(U_CR, 8u << 4);
++		W(U_DMRX, 0xffffff);
++		W(U_CR, 80u << 4);                      /* tell when the line falls silent */
++		bt.snap = 0;
++		return 0;
++	}
++	return EINVAL;
++}
++
++static void
++bt_flow(uint32_t on)
++{
++	uint32_t lvl = FIFO_WORDS - 12, v = (lvl & 0x3f) | ((lvl << 2) & 0xffffff00u);
++	bt.flow = on != 0;
++	if (on) {
++		W(U_MR1, v | 0xc0);
++	} else {
++		W(U_MR1, v);
++		W(U_CR, 14u << 4);                      /* RTS away: the chip holds its data */
++	}
++}
++
++static int
++bt_power(uint32_t on)
++{
++	volatile uint32_t *vote, *branch;
++	if (bt.u == NULL) {
++		bt.gcc_va = (volatile uint32_t *)ml_io_map(bt.gcc[0], 0x80000);
++		bt.gicd = (volatile uint32_t *)ml_io_map(bt.gicd_pa, 0x10000);
++		bt.u = (volatile uint32_t *)ml_io_map(bt.uart[0], bt.uart[1]);
++		if (bt.u == NULL || bt.gcc_va == NULL || bt.gicd == NULL) {
++			bt.u = NULL;
++			return ENOMEM;
++		}
++	}
++	vote = bt.gcc_va + bt.gcc[3] / 4;
++	branch = bt.gcc_va + bt.gcc[1] / 4;
++	if (!on) {
++		if (bt.on) {
++			W(U_ISR, 0);
++			bt.on = false;
++			*branch &= ~1u;
++		}
++		return 0;
++	}
++	for (uint32_t i = 0; i + 3 <= bt.nrpm;) {       /* {type, id, pairs, key, value ...} */
++		uint32_t n = bt.rpm[i + 2];
++		if (n == 0 || i + 3 + 2 * n > bt.nrpm) {
++			break;
++		}
++		if (lavender_rpm_req("bluetooth supply", bt.rpm[i], bt.rpm[i + 1], &bt.rpm[i + 3], n) != 0) {
++			printf("SWEET BT: supply 0x%x %u refused\n", bt.rpm[i], bt.rpm[i + 1]);
++		}
++		i += 3 + 2 * n;
++	}
++	*vote |= 1u << bt.gcc[4];
++	*branch |= 1;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (int k = 0; k < 200 && (*branch & (1u << 31)); k++) {
++		delay(1);
++	}
++	for (uint32_t i = 0; i + 2 <= bt.npins; i += 2) {       /* {address, function}: 2 mA, no pull */
++		volatile uint32_t *p = (volatile uint32_t *)ml_io_map(bt.pins[i], 0x1000);
++		if (p != NULL) {
++			*p = (*p & ~0x3ffu) | (bt.pins[i + 1] << 2);
++		}
++	}
++	bt.on = true;
++	W(U_ISR, 0);
++	bt_flow(0);
++	int e = bt_speed(115200);
++	printf("SWEET BT: port on: branch 0x%x, status 0x%x (%d)\n", *branch, R(U_SR), e);
++	if (e == 0 && !bt.irq && sweet_spi_handler != NULL) {
++		uint32_t id = bt.spi + 32, w = id / 32, b = 1u << (id % 32);
++		bt.gicd[(0x80 + 4 * w) / 4] |= b;
++		((volatile uint8_t *)bt.gicd)[0x400 + id] = 0xa0;
++		bt.gicd[(0xc00 + 4 * (id / 16)) / 4] &= ~(2u << (2 * (id % 16)));
++		bt.gicd[(0x6000 + 8 * id) / 4 + 1] = 0;
++		bt.gicd[(0x6000 + 8 * id) / 4] = 1u << 31;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		bt.gicd[(0x100 + 4 * w) / 4] = b;
++		bt.irq = true;
++	}
++	return e;
++}
++
++/* ---- records for the thread; mtx held ---- */
++static void
++bt_qcopy(const void *d, uint32_t n)
++{
++	const uint8_t *s = d;
++	while (n != 0) {
++		uint32_t k = MIN(n, (uint32_t)sizeof(bt.q) - bt.qw);
++		memcpy(bt.q + bt.qw, s, k);
++		bt.qw = (bt.qw + k) % sizeof(bt.q);
++		s += k;
++		n -= k;
++	}
++}
++
++static int
++bt_put(uint32_t kind, const void *d, uint32_t n)
++{
++	uint8_t h[3] = { (uint8_t)n, (uint8_t)(n >> 8), (uint8_t)kind };
++	if (n == 0 || n > sizeof(bt.tx) || bt.qn + n + 3 > sizeof(bt.q)) {
++		bt.n_drop++;
++		return ENOBUFS;
++	}
++	bt_qcopy(h, 3);
++	bt_qcopy(d, n);
++	bt.qn += n + 3;
++	return 0;
++}
++
++static void
++bt_take(uint8_t *d, uint32_t n, bool peek)
++{
++	uint32_t r = bt.qr;
++	for (uint32_t i = 0; i < n; i++) {
++		d[i] = bt.q[r];
++		r = (r + 1) % sizeof(bt.q);
++	}
++	if (!peek) {
++		bt.qr = r;
++		bt.qn -= n;
++	}
++}
++
++/* a packet's size as far as its first bytes tell: 0 = not yet, 1 = no such packet */
++static uint32_t
++bt_size(const uint8_t *p, uint32_t n)
++{
++	switch (p[0]) {
++	case 1:
++		return n < 4 ? 0 : 4u + p[3];
++	case 2:
++		return n < 5 ? 0 : 5u + (p[3] | p[4] << 8);
++	case 3:
++		return n < 4 ? 0 : 4u + p[3];
++	case 4:
++		return n < 3 ? 0 : 3u + p[2];
++	case 5:
++		return n < 5 ? 0 : 5u + ((p[3] | p[4] << 8) & 0x3fff);
++	default:
++		return 1;
++	}
++}
++
++/* the thread, no lock: whole pieces to a program. It waits for room: the chip is held back by RTS then */
++static void
++bt_up(uint32_t unit, void *d, uint32_t n)
++{
++	if (unit == 0) {
++		bt.n_drop++;
++		return;
++	}
++	for (int i = 0; i < 400; i++) {
++		errno_t e = ctl_enqueuedata(bt.ctl, unit, d, n, CTL_DATA_EOR);
++		if (e != ENOBUFS) {
++			bt.n_drop += e != 0;
++			return;
++		}
++		delay(100);
++		(void)tsleep(&bt.rxn, PZERO, "btroom", hz / 100 + 1);
++	}
++	bt.n_drop++;
++}
++
++static void
++bt_byte(uint8_t c)
++{
++	if (bt.rxn == 0) {
++		if (c == 0xfd) {                        /* it wants to talk */
++			bt.ack = true;
++			return;
++		}
++		if (c == 0xfc) {
++			bt.awake = true;
++			bt.tries = 0;
++			return;
++		}
++		if (c == 0xfe) {
++			return;
++		}
++	}
++	bt.rx[bt.rxn++] = c;
++	uint32_t z = bt_size(bt.rx, bt.rxn);
++	if (z == 1 || z > sizeof(bt.rx)) {
++		if (bt.n_bad++ < 20) {
++			printf("SWEET BT: not a packet: %02x\n", bt.rx[0]);
++		}
++		bt.rxn = 0;
++	} else if (z != 0 && bt.rxn >= z) {
++		bt.n_in++;
++		bt_up(bt.unit_hci, bt.rx, z);
++		bt.rxn = 0;
++	}
++}
++
++static bool
++bt_receive(void)
++{
++	uint8_t raw[FIFO_WORDS * 4];
++	uint32_t isr = R(U_ISR), sr = R(U_SR), want, n = 0;
++	bool stale = (isr & I_RXSTALE) != 0;
++	if (sr & SR_OVERRUN) {
++		bt.n_over++;
++		W(U_CR, 3u << 4);
++	}
++	if (stale) {
++		want = R(U_SNAP) - bt.snap;
++		bt.snap = 0;
++	} else if (isr & I_RXLEV) {
++		want = 4 * R(U_RFWR);
++		bt.snap += want;
++	} else {
++		return false;
++	}
++	if (want > 0xffffff) {
++		want = 0;
++	}
++	while (want != 0) {
++		if ((R(U_SR) & SR_RX_READY) == 0) {
++			if (!stale) {
++				bt.snap -= want;
++			}
++			break;
++		}
++		uint32_t w = R(U_FIFO), k = MIN(want, 4u);
++		for (uint32_t i = 0; i < k; i++) {
++			raw[n++] = (uint8_t)(w >> (8 * i));
++		}
++		want -= k;
++		if (n > sizeof(raw) - 4 || want == 0) {
++			if (bt.raw) {
++				bt_up(bt.unit_raw, raw, n);
++			} else {
++				for (uint32_t i = 0; i < n; i++) {
++					bt_byte(raw[i]);
++				}
++			}
++			n = 0;
++		}
++	}
++	if (n != 0) {
++		if (bt.raw) {
++			bt_up(bt.unit_raw, raw, n);
++		} else {
++			for (uint32_t i = 0; i < n; i++) {
++				bt_byte(raw[i]);
++			}
++		}
++	}
++	if (stale) {
++		W(U_CR, 8u << 4);
++		W(U_DMRX, 0xffffff);
++		W(U_CR, 80u << 4);
++	}
++	return true;
++}
++
++static void
++bt_one(uint8_t c)
++{
++	bt.tx[0] = c;
++	bt.txn = 1;
++	bt.txp = 0;
++	bt.txgo = false;
++}
++
++/* what goes out next, if anything; false = nothing now */
++static bool
++bt_next(void)
++{
++	uint8_t h[3];
++	uint64_t now = mach_absolute_time();
++	if (!bt.raw && bt.ack) {
++		bt.ack = false;
++		bt_one(0xfc);
++		return true;
++	}
++	lck_mtx_lock(bt.mtx);
++	while (bt.qn >= 3) {
++		bt_take(h, 3, true);
++		uint32_t n = h[0] | h[1] << 8;
++		if (h[2] == K_HCI && !bt.raw && !bt.awake && bt.tries < 11) {
++			lck_mtx_unlock(bt.mtx);
++			if (now < bt.wake_at && bt.tries != 0) {
++				return false;
++			}
++			if (++bt.tries == 11) {
++				printf("SWEET BT: the chip does not wake up\n");
++			}
++			bt.wake_at = bt_in(100);
++			bt.n_wake++;
++			bt_one(0xfd);
++			return true;
++		}
++		bt_take(h, 3, false);
++		bt_take(bt.tx, n, false);
++		if (h[2] == K_BACK) {
++			lck_mtx_unlock(bt.mtx);
++			bt_up(bt.unit_hci, bt.tx, n);
++			lck_mtx_lock(bt.mtx);
++			continue;
++		}
++		lck_mtx_unlock(bt.mtx);
++		bt.txn = n;
++		bt.txp = 0;
++		bt.txgo = false;
++		bt.n_out++;
++		bt.idle_at = bt_in(2000);
++		return true;
++	}
++	lck_mtx_unlock(bt.mtx);
++	if (!bt.raw && bt.awake && now >= bt.idle_at) {
++		bt.awake = false;
++		bt.tries = 0;
++		bt_one(0xfe);
++		return true;
++	}
++	return false;
++}
++
++/* true: more to do as soon as there is room */
++static bool
++bt_send(void)
++{
++	for (;;) {
++		if (bt.txp >= bt.txn && !bt_next()) {
++			return false;
++		}
++		if (!bt.txgo) {
++			if ((R(U_SR) & SR_TX_EMPTY) == 0 && (R(U_ISR) & I_TX_READY) == 0) {
++				return true;
++			}
++			W(U_CR, 3u << 8);
++			W(U_NCF, bt.txn);
++			(void)R(U_NCF);
++			bt.txgo = true;
++		}
++		while (bt.txp < bt.txn) {
++			if ((R(U_SR) & SR_TX_READY) == 0) {
++				return true;
++			}
++			uint32_t w = 0, k = MIN(4u, bt.txn - bt.txp);
++			memcpy(&w, bt.tx + bt.txp, k);
++			W(U_FIFO, w);
++			bt.txp += k;
++		}
++	}
++}
++
++static bool
++bt_sent(void)
++{
++	return bt.qn == 0 && bt.txp >= bt.txn && (R(U_SR) & SR_TX_EMPTY) != 0;
++}
++
++static void
++bt_op(void)
++{
++	uint32_t op = bt.op, a = bt.op_arg;
++	int e = 0;
++	if (op == 0 || bt.op_done) {
++		return;
++	}
++	if (op != OPT_POWER && !bt.on) {
++		e = ENXIO;
++	} else if (op != OPT_POWER && !bt_sent()) {
++		return;                                 /* first what was written before */
++	} else if (op == OPT_POWER) {
++		bt.raw = true;
++		bt.txn = bt.txp = bt.rxn = 0;
++		lck_mtx_lock(bt.mtx);
++		bt.qr = bt.qw = bt.qn = bt.asn = 0;
++		lck_mtx_unlock(bt.mtx);
++		e = bt_power(a);
++	} else if (op == OPT_SPEED) {
++		delay(200);
++		e = bt_speed(a);
++		if (!bt.flow) {
++			bt_flow(0);
++		}
++	} else if (op == OPT_FLOW) {
++		bt_flow(a);
++	} else if (op == OPT_MODE) {
++		bt.rxn = 0;
++		bt.awake = bt.ack = false;
++		bt.tries = 0;
++		bt.raw = a == 0;
++	}
++	bt.op_err = e;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	bt.op_done = true;
++	wakeup((void *)(uintptr_t)&bt.op);
++}
++
++static void
++bt_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	for (;;) {
++		bool more = false;
++		uint32_t ms = 1000, kick = bt.kick;
++		__asm__ volatile ("dmb ish" ::: "memory");
++		bt_op();
++		if (bt.on) {
++			while (bt_receive()) {
++			}
++			more = bt_send();
++			ms = !bt.irq ? 2 : more || !bt_sent() ? 1 : bt.tries != 0 && !bt.awake ? 20 : bt.awake ? 200 : 1000;
++			if (bt.op != 0 && !bt.op_done) {
++				ms = 1;
++			}
++		}
++		assert_wait_timeout((event_t)&bt, THREAD_UNINT, ms, NSEC_PER_MSEC);
++		if (bt.on) {
++			W(U_ISR, I_RXLEV | I_RXSTALE | (more ? I_TXLEV : 0));
++		}
++		if (bt.kick != kick) {
++			clear_wait(current_thread(), THREAD_AWAKENED);  /* came in meanwhile */
++		}
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++static int
++bt_ask(uint32_t op, uint32_t a)
++{
++	int e = 0;
++	lck_mtx_lock(bt.mtx);
++	while (bt.op != 0) {
++		if (msleep((void *)(uintptr_t)&bt.op_arg, bt.mtx, PZERO | PCATCH, "btask", NULL) != 0) {
++			lck_mtx_unlock(bt.mtx);
++			return EINTR;
++		}
++	}
++	bt.op_done = false;
++	bt.op_arg = a;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	bt.op = op;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	bt.kick++;
++	thread_wakeup((event_t)&bt);
++	struct timespec ts = { 0, 20 * NSEC_PER_MSEC };
++	for (int i = 0; i < 150 && !bt.op_done; i++) {
++		(void)msleep((void *)(uintptr_t)&bt.op, bt.mtx, PZERO, "btop", &ts);
++	}
++	e = bt.op_done ? bt.op_err : ETIMEDOUT;
++	bt.op = 0;
++	wakeup((void *)(uintptr_t)&bt.op_arg);
++	lck_mtx_unlock(bt.mtx);
++	return e;
++}
++
++/* ---- the socket ---- */
++static errno_t
++bt_connect(kern_ctl_ref r __unused, struct sockaddr_ctl *sac, void **info)
++{
++	*info = NULL;
++	lck_mtx_lock(bt.mtx);
++	bt.unit_hci = sac->sc_unit;
++	bt.asn = 0;
++	lck_mtx_unlock(bt.mtx);
++	printf("SWEET BT: a program is connected (%u)\n", sac->sc_unit);
++	return 0;
++}
++
++static errno_t
++bt_disconnect(kern_ctl_ref r __unused, u_int32_t unit, void *info __unused)
++{
++	lck_mtx_lock(bt.mtx);
++	if (bt.unit_hci == unit) {
++		bt.unit_hci = 0;
++	}
++	if (bt.unit_raw == unit) {
++		bt.unit_raw = 0;
++	}
++	lck_mtx_unlock(bt.mtx);
++	printf("SWEET BT: a program is gone (%u): %u packets in, %u out, %u bad, %u dropped, %u overruns, %u wake-ups, %u interrupts\n", unit,
++	    bt.n_in, bt.n_out, bt.n_bad, bt.n_drop, bt.n_over, bt.n_wake, bt.n_irq);
++	return 0;
++}
++
++/* a whole packet of the program; mtx held */
++static int
++bt_packet(void)
++{
++	const uint8_t *p = bt.as;
++	if (p[0] == 1 && (p[2] >> 2) == 0x3f) {         /* a maker's own command, not of this chip's maker: "unknown command" */
++		uint8_t a[7] = { 4, 0x0e, 4, 1, p[1], p[2], 1 };
++		if (bt.n_vendor++ < 60) {
++			printf("SWEET BT: maker's command %02x%02x, %u bytes: answered here\n", p[2], p[1], p[3]);
++		}
++		return bt_put(K_BACK, a, sizeof(a));
++	}
++	return bt_put(K_HCI, bt.as, bt.asn);
++}
++
++static errno_t
++bt_write(kern_ctl_ref r __unused, u_int32_t unit, void *info __unused, mbuf_t m, int flags __unused)
++{
++	int e = 0;
++	lck_mtx_lock(bt.mtx);
++	if (!bt.on) {
++		e = ENXIO;
++	} else if (unit == bt.unit_raw && bt.raw) {
++		for (mbuf_t x = m; x != NULL && e == 0; x = mbuf_next(x)) {
++			const uint8_t *d = mbuf_data(x);
++			for (size_t n = mbuf_len(x); n != 0 && e == 0;) {
++				uint32_t k = (uint32_t)MIN(n, sizeof(bt.tx));
++				e = bt_put(K_RAW, d, k);
++				d += k;
++				n -= k;
++			}
++		}
++	} else if (unit == bt.unit_hci && !bt.raw) {
++		for (mbuf_t x = m; x != NULL && e == 0; x = mbuf_next(x)) {
++			const uint8_t *d = mbuf_data(x);
++			size_t n = mbuf_len(x);
++			while (n-- != 0 && e == 0) {
++				bt.as[bt.asn++] = *d++;
++				uint32_t z = bt_size(bt.as, bt.asn);
++				if (z == 1 || z > sizeof(bt.as)) {
++					printf("SWEET BT: the program sent no packet: %02x\n", bt.as[0]);
++					bt.asn = 0;
++				} else if (z != 0 && bt.asn >= z) {
++					e = bt_packet();
++					bt.asn = 0;
++				}
++			}
++		}
++	} else {
++		e = EBUSY;
++	}
++	lck_mtx_unlock(bt.mtx);
++	mbuf_freem(m);
++	bt.kick++;
++	thread_wakeup((event_t)&bt);
++	return e;
++}
++
++static errno_t
++bt_setopt(kern_ctl_ref r __unused, u_int32_t unit, void *info __unused, int opt, void *data, size_t len)
++{
++	uint32_t v = 0;
++	if ((uint32_t)opt == OPT_TERMIOS_SET) {         /* the speed is the chip's and ours to know */
++		return 0;
++	}
++	if (len < 4 || data == NULL || !kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	memcpy(&v, data, 4);
++	if (opt == OPT_POWER) {
++		lck_mtx_lock(bt.mtx);
++		bt.unit_raw = unit;
++		if (bt.unit_hci == unit) {
++			bt.unit_hci = 0;
++		}
++		lck_mtx_unlock(bt.mtx);
++	} else if (opt < OPT_POWER || opt > OPT_MODE || unit != bt.unit_raw) {
++		return EINVAL;
++	}
++	return bt_ask((uint32_t)opt, v);
++}
++
++static errno_t
++bt_getopt(kern_ctl_ref r __unused, u_int32_t unit __unused, void *info __unused, int opt, void *data, size_t *len)
++{
++	if ((uint32_t)opt == OPT_TERMIOS_GET) {
++		if (data != NULL) {
++			bzero(data, *len);
++		}
++		return 0;
++	}
++	if (opt == OPT_DRAIN) {
++		return bt_ask(OPT_DRAIN, 0);
++	}
++	if (opt == OPT_STATE && data != NULL && *len >= 32) {
++		uint32_t s[8] = { (bt.on ? 1u : 0) | (bt.raw ? 2u : 0) | (bt.irq ? 4u : 0) | (bt.awake ? 8u : 0), bt.n_in, bt.n_out, bt.n_bad,
++			          bt.n_drop, bt.n_over, bt.n_wake, bt.n_irq };
++		memcpy(data, s, 32);
++		*len = 32;
++		return 0;
++	}
++	return EINVAL;
++}
++
++void
++sweet_bt_init(void)
++{
++	static struct kern_ctl_reg reg = {
++		.ctl_name = BT_CTL,
++		.ctl_flags = CTL_FLAG_REG_SOCK_STREAM,
++		.ctl_sendsize = 16384,
++		.ctl_recvsize = 65536,
++		.ctl_connect = bt_connect,
++		.ctl_disconnect = bt_disconnect,
++		.ctl_send = bt_write,
++		.ctl_setopt = bt_setopt,
++		.ctl_getopt = bt_getopt,
++	};
++	DTEntry e = NULL;
++	thread_t th;
++	if (SecureDTLookupEntry(NULL, "/bluetooth", &e) != kSuccess || bt.dt) {
++		return;
++	}
++	uint32_t a = bt_words(e, "uart", bt.uart, 2), b = bt_words(e, "uart-spi", &bt.spi, 1), c = bt_words(e, "gic", &bt.gicd_pa, 1),
++	    d = bt_words(e, "clock-regs", bt.gcc, 5);
++	bt.npins = bt_words(e, "pins", bt.pins, 16);
++	bt.nspeeds = bt_words(e, "uart-speeds", bt.speeds, 40);
++	bt.nrpm = bt_words(e, "rpm-requests", bt.rpm, 32);
++	if (a != 2 || b != 1 || c != 1 || d != 5 || bt.nspeeds < 5) {
++		printf("SWEET BT: the device tree node lacks something (%u %u %u %u %u)\n", a, b, c, d, bt.nspeeds);
++		return;
++	}
++	bt.dt = true;
++	bt.raw = true;
++	bt.grp = lck_grp_alloc_init("sweetbt", LCK_GRP_ATTR_NULL);
++	bt.mtx = lck_mtx_alloc_init(bt.grp, LCK_ATTR_NULL);
++	int err = ctl_register(&reg, &bt.ctl);
++	if (err != 0 || kernel_thread_start(bt_thread, NULL, &th) != KERN_SUCCESS) {
++		printf("SWEET BT: no socket (%d)\n", err);
++		return;
++	}
++	thread_deallocate(th);
++	printf("SWEET BT: socket " BT_CTL ", UART 0x%x, interrupt %u, %u speeds, %u pins\n", bt.uart[0], bt.spi, bt.nspeeds / 5, bt.npins / 2);
++}
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1098,6 +1098,8 @@
+ static volatile uint32_t *gicd;
+ static volatile uint32_t gpu_irqs, gpu_irq_status, gpu_irq_other, gpu_irq_other_id;
+ 
++extern bool sweet_bt_spi(uint32_t intid);
++
+ static void
+ gpu_spi(uint32_t intid)
+ {
+@@ -1106,6 +1108,9 @@
+ 		gw(0x37, st);                           /* RBBM_INT_CLEAR_CMD */
+ 		gpu_irq_status |= st;
+ 		gpu_irqs++;
++		return;
++	}
++	if (sweet_bt_spi(intid)) {                      /* 0363 */
+ 		return;
+ 	}
+ 	/* nobody's: keep it from firing again */
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -6781,6 +6781,10 @@
+ 	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	{                                               /* 0363 */
++		extern void sweet_bt_init(void);
++		sweet_bt_init();
++	}
+ 	int livelog = 1;
+ 	PE_parse_boot_argn("sweetusblog", &livelog, sizeof(livelog));
+ 	if (kernel_thread_start(adsp_card_thread, NULL, &thread) == KERN_SUCCESS) {
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -6375,6 +6375,11 @@
+ 		e->setProperty("mac-address-bluetooth0", (void *)(uintptr_t)mac, 6);
+ 		e->release();
+ 	}
++	IORegistryEntry *b = IORegistryEntry::fromPath("/bluetooth", gIODTPlane);       /* 0363: bluetoothd looks here */
++	if (b != NULL) {
++		b->setProperty("local-mac-address", (void *)(uintptr_t)mac, 6);
++		b->release();
++	}
+ 	LOG("t=%u ms: dms: Bluetooth address from the modem: %02x:%02x:%02x:**:**:** -> /chosen: %s", g_ms, mac[0], mac[1], mac[2],
+ 	    e != NULL ? "set" : "no such node");
+ }

@@ -1,0 +1,22 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5813,13 +5813,16 @@
+ 		/*
+ 		 * 0342: launchd takes DYLD_ variables out of its jobs, so the programs in the device tree's /baseband
+ 		 * "sweet-inserted" (0341) get the one in "sweet-inserted-variable" here.
++		 * 0366: or their own: "sweet-var-" and the first characters of the name (property names have 31).
+ 		 */
+ 		{
+ 			extern int sweet_dt_lists(const char *path, const char *prop, const char *name);
+ 			extern int sweet_dt_string(const char *path, const char *prop, char *out, uint32_t room);
+-			char var[128];
++			char var[128], prop[32];
++			snprintf(prop, sizeof(prop), "sweet-var-%s", base);
+ 			if (sweet_dt_lists("IODeviceTree:/baseband", "sweet-inserted", base) &&
+-			    sweet_dt_string("IODeviceTree:/baseband", "sweet-inserted-variable", var, sizeof(var)) &&
++			    (sweet_dt_string("IODeviceTree:/baseband", prop, var, sizeof(var)) ||
++			    sweet_dt_string("IODeviceTree:/baseband", "sweet-inserted-variable", var, sizeof(var))) &&
+ 			    imgp->ip_argspace >= new_ptr_size + (int)strlen(var) + 1 &&
+ 			    exec_add_user_string(imgp, CAST_USER_ADDR_T(var), UIO_SYSSPACE, TRUE) == 0) {
+ 				imgp->ip_argspace -= new_ptr_size;

@@ -1,0 +1,155 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2220,6 +2220,8 @@
+ static volatile int hp_vol = 0;         /* dB, in the digital codec; 0356: as Android and as heard by ear, -30 before */
+ static volatile bool jack_on = true;
+ static volatile uint32_t jack_in;       /* 0336: 1 = a plug is in */
++static uint32_t jack_mic;               /* 0357: 1 = its cable has a microphone */
++static uint32_t mic_from;
+ static void jack_tick(void);
+ /*
+  * 0331: the microphone and the earpiece at the same time. They share the codec's clock, bias and PDM
+@@ -4577,6 +4579,12 @@
+ 		mic_dig_bits(0x1a0, 7, 0);
+ 	}
+ 	(void)lavender_codec_bits(0xf160, 0x80, 0x00);
++	if (mic_from == 2) {
++		(void)lavender_codec_bits(0xf161, 0x80, 0x00);
++		(void)lavender_codec_bits(0xf051, 0x03, 0x02);
++		(void)lavender_codec_bits(0xf142, 0x02, 0x00);
++	}
++	mic_from = 0;
+ 	(void)lavender_codec_bits(0xf04a, 0x10, 0x00);
+ 	(void)lavender_codec_bits(0xf049, 0x20, 0x00);
+ 	(void)lavender_codec_bits(0xf050, 0x03, 0x02);
+@@ -4733,6 +4741,40 @@
+ 	}
+ }
+ 
++/*
++ * 0357: which microphone the decimator takes: the phone's (ADC1) or the cable's (ADC2, input 2). Also while recording, when a
++ * plug comes or goes. ADC2 as msm_anlg_cdc_codec_enable_adc switches it on, with the gain of ADC1.
++ */
++static volatile bool mic_cable = true;
++
++static void
++mic_input(void)
++{
++	uint32_t from = jack_in && jack_mic && mic_cable ? 2 : 1;
++	int e = 0;
++	if (from == mic_from) {
++		return;
++	}
++	if (from == 2) {
++		e |= lavender_codec_bits(0xf142, 0x02, 0x02);
++		e |= lavender_codec_bits(0xf163, 0x10, 0x10);
++		e |= lavender_codec_bits(0xf051, 0x03, 0x00);
++		delay(1000);
++		e |= lavender_codec_bits(0xf161, 0xf8, 0x80 | (8u << 3));
++		delay(12000);
++		e |= lavender_codec_bits(0xf163, 0x10, 0x00);
++		delay(1000);
++	}
++	mic_dig_bits(0x1a0, 7, from);
++	if (from == 1 && mic_from == 2) {
++		e |= lavender_codec_bits(0xf161, 0x80, 0x00);
++		e |= lavender_codec_bits(0xf051, 0x03, 0x02);
++		e |= lavender_codec_bits(0xf142, 0x02, 0x00);
++	}
++	mic_from = from;
++	printf("SWEET MIC: records from the %s (%d)\n", from == 2 ? "cable" : "phone", e);
++}
++
+ static void
+ mic_tick(void)
+ {
+@@ -4754,6 +4796,7 @@
+ 		return;
+ 	}
+ 	if (s == MIC_REC) {
++		mic_input();
+ 		if (!mic.unmuted && mach_absolute_time() >= mic.wait) {
+ 			mic_dig_bits(0x288, 1, 0);
+ 			mic.unmuted = 1;
+@@ -5480,23 +5523,22 @@
+ }
+ 
+ /*
+- * 0356: the button on the cable. A small current goes through the cable's microphone (wcd_enable_curr_micbias, WCD_MBHC_EN_CS);
+- * 0xf158 has one bit per threshold the voltage is above: 0 = shorted, the button; also 0 all the time without a microphone.
+- * Thresholds as this phone's kernel has them: 75, 225, 450, 500, 500 mV (100 mV << 5 | 12 mV << 2).
++ * 0357: the button on the cable. The cable's microphone gets its bias (2), and the comparator on its line (0xf159 bit 1, with
++ * the current source of 0xf150 on) is 0; the button shorts the line: 1. 1 all the time: no microphone. Seen with the user's
++ * headset: 5 of 5 long presses and a double one, the shortest 0.13 s. (0xf158, used by 0356, only says which button it was,
++ * after an interrupt.)
+  */
+ extern void sweet_hid_key(int key, int down);
+ static volatile bool jack_btn = true, jack_say;
+-static uint32_t jack_mic;               /* 1 = the plug has a microphone */
+ static uint32_t jack_presses;
+ 
+ static void
+ jack_button(bool in)
+ {
+ 	static const struct ear_reg on[] = {
+-		{ 0xf153, 0xfc, 0x18 }, { 0xf154, 0xfc, 0x48 }, { 0xf155, 0xfc, 0x90 }, { 0xf156, 0xff, 0xa2 }, { 0xf157, 0xfc, 0xa0 },
+-		{ 0xf144, 0xc0, 0x00 }, { 0xf151, 0xf0, 0xb0 },
++		{ 0xf147, 0x18, 0x00 }, { 0xf142, 0x18, 0x18 }, { 0xf144, 0xe0, 0x80 }, { 0xf150, 0x07, 0x07 }, { 0xf151, 0xf0, 0x80 },
+ 	}, off[] = {
+-		{ 0xf151, 0xf0, 0x00 },
++		{ 0xf151, 0xf0, 0x00 }, { 0xf150, 0x06, 0x00 }, { 0xf144, 0xe0, 0x20 }, { 0xf142, 0x18, 0x00 }, { 0xf147, 0x18, 0x10 },
+ 	};
+ 	static bool ready, down;
+ 	static uint64_t since;
+@@ -5524,26 +5566,25 @@
+ 		printf("SWEET JACK: button detector on (%d)\n", e);
+ 		return;
+ 	}
+-	if (mach_absolute_time() < since || lavender_codec_read(0xf158, &v) != 0) {
+-		return;
+-	}
++	if (mach_absolute_time() < since || lavender_codec_read(0xf159, &v) != 0 || (v & 0x10) != 0) {
++		return;
++	}
++	v &= 2;
+ 	same = v == last ? same + 1 : 0;
+ 	last = v;
+ 	if (jack_say && v != said) {
+-		uint8_t z = 0;
+ 		said = v;
+-		(void)lavender_codec_read(0xf159, &z);
+-		printf("SWEET JACK: button value %02x, plug %02x\n", v, z);
+-	}
+-	if (same == 0) {                                /* counts when it is read twice */
+-		return;
+-	}
+-	if (v != 0 && jack_mic == 0 && same > 10) {
++		printf("SWEET JACK: microphone line %s\n", v ? "shorted" : "up");
++	}
++	if (same < 2) {                                 /* counts when it is read three times, 20 ms apart: a plug on its way out shorts it too */
++		return;
++	}
++	if (v == 0 && jack_mic == 0 && same > 10) {
+ 		jack_mic = 1;
+-		printf("SWEET JACK: the cable has a microphone (%02x)\n", v);
+-	}
+-	if (jack_mic != 0 && down != (v == 0)) {
+-		down = v == 0;
++		printf("SWEET JACK: the cable has a microphone\n");
++	}
++	if (jack_mic != 0 && down != (v != 0)) {
++		down = v != 0;
+ 		jack_presses += down;
+ 		printf("SWEET JACK: button %s\n", down ? "down" : "up");
+ 		sweet_hid_key(4, down);
+@@ -6141,6 +6182,9 @@
+ 	} else if (strcmp(c, "jack say 0") == 0 || strcmp(c, "jack say 1") == 0) {      /* 0356: each new button value in the log */
+ 		jack_say = c[9] == '1';
+ 		snprintf(out, n, "ok");
++	} else if (strcmp(c, "jack mic 0") == 0 || strcmp(c, "jack mic 1") == 0) {      /* 0357: may the cable's microphone be used */
++		mic_cable = c[9] == '1';
++		snprintf(out, n, "ok; now from %s", mic_from == 2 ? "the cable" : mic_from == 1 ? "the phone" : "none");
+ 	} else if (strcmp(c, "jack button 0") == 0 || strcmp(c, "jack button 1") == 0) {
+ 		jack_btn = c[12] == '1';
+ 		snprintf(out, n, "ok");

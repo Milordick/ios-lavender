@@ -1,0 +1,136 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -3307,6 +3307,8 @@
+ 	bool reg;                                       /* this call's voice path has the table */
+ } vt;
+ static volatile unsigned vc_vol = 0;                    /* the step wanted */
++static volatile unsigned vc_hpvol = 0;                  /* 0358: the same for the headphones; they start at the quietest step */
++#define VC_VOL          (vc.spk ? vc_vol : vc_hpvol)
+ static unsigned vc_vol_set = 99;                        /* the ADSP was told */
+ static volatile uint32_t vc_vol_status = 0xffffffff;
+ static struct { uint32_t op, len, n; uint8_t b[32]; } vc_raw;   /* the answer to "call raw" */
+@@ -5276,7 +5278,7 @@
+ 	}
+ 	case 5: {
+ 		struct { uint16_t dir, tx; uint32_t tx_top; uint16_t rx; uint32_t rx_top, profile, mode; uint16_t ec; char name[20]; }
+-		__attribute__((packed)) m = { 2, MIC_PORT, vc.cancel ? 0x00010F71 : 0x00010F70, (uint16_t)VC_RX, vc.spk ? 0x00010F77 : 0x00010F70, 0x0001135E, 0x00010F7C, 0xffff, { 0 } };
++		__attribute__((packed)) m = { 2, MIC_PORT, vc.cancel ? 0x00010F71 : 0x00010F70, (uint16_t)VC_RX, vc.spk || ear_hp ? 0x00010F77 : 0x00010F70, 0x0001135E, 0x00010F7C, 0xffff, { 0 } };
+ 		vc_send(11, vc.version >= 22 ? 0x00013169u : 0x000112BFu, &m, sizeof(m));
+ 		break;
+ 	}
+@@ -5467,10 +5469,10 @@
+ 			vc.muted = vc.mute;
+ 			printf("SWEET CALL: microphone %s\n", vc.muted ? "off" : "on");
+ 			snd_cmd(10, 0x0001138Bu, 0, (uint16_t)vc.ports[1], VC_CMD + 50, m, sizeof(m));
+-		} else if (vt.reg && vc_vol_set != vc_vol) {    /* 0351: at once the first time, then over 20 ms */
++		} else if (vt.reg && vc_vol_set != VC_VOL) {    /* 0351: at once the first time, then over 20 ms */
+ 			struct { uint16_t dir; uint32_t step; uint16_t ms; }
+-			__attribute__((packed)) m = { 1, vc_vol, vc_vol_set == 99 ? 0 : 20 };
+-			vc_vol_set = vc_vol;
++			__attribute__((packed)) m = { 1, VC_VOL, vc_vol_set == 99 ? 0 : 20 };
++			vc_vol_set = m.step;
+ 			snd_cmd(11, 0x000112C2u, 0, (uint16_t)vc.ports[2], VC_CMD + 51, &m, sizeof(m));
+ 		}
+ 		return;
+@@ -5497,7 +5499,7 @@
+ 	} else if (s >= 16) {
+ 		vc.ports[18 - s] = 0;
+ 	}
+-	vc_go(s == 9 && vc.spk && vt.size != 0 ? 20 : s == 15 ? 22 : s + 1);
++	vc_go(s == 9 && (vc.spk || ear_hp) && vt.size != 0 ? 20 : s == 15 ? 22 : s + 1);
+ }
+ 
+ /*
+@@ -6131,9 +6133,9 @@
+ 		snprintf(out, n, "level %u of %u in calls; the amplifier has %u", vc_amp, (unsigned)AMP_CALL_LEVELS - 1, amp_level_set);
+ 	} else if (strncmp(c, "call step ", 10) == 0) { /* 0351: also during a call */
+ 		if (c[10] >= '0' && c[10] <= '9' && (uint32_t)(c[10] - '0') < vt.steps && c[11] == 0) {
+-			vc_vol = (unsigned)(c[10] - '0');
+-		}
+-		snprintf(out, n, "step %u of %u; the ADSP has %u, its answer 0x%x", vc_vol, vt.steps, vc_vol_set, vc_vol_status);
++			*(snd_route == 2 ? &vc_hpvol : &vc_vol) = (unsigned)(c[10] - '0');       /* of the output in use */
++		}
++		snprintf(out, n, "step %u of %u; the ADSP has %u, its answer 0x%x", snd_route == 2 ? vc_hpvol : vc_vol, vt.steps, vc_vol_set, vc_vol_status);
+ 	} else if (strcmp(c, "diag clear") == 0) {      /* 0352: room for the ADSP's messages from here on */
+ 		dg_len = 0;
+ 		snprintf(out, n, "ok");
+@@ -6185,6 +6187,24 @@
+ 	} else if (strcmp(c, "jack mic 0") == 0 || strcmp(c, "jack mic 1") == 0) {      /* 0357: may the cable's microphone be used */
+ 		mic_cable = c[9] == '1';
+ 		snprintf(out, n, "ok; now from %s", mic_from == 2 ? "the cable" : mic_from == 1 ? "the phone" : "none");
++	} else if (strcmp(c, "jack path") == 0) {       /* 0358: the outputs' registers as they are now, into the log */
++		ear_dump("now");
++		snprintf(out, n, "in the log; step %u, %s, port %s", ear_step, ear_hp ? "headphones" : "earpiece", ear.up ? "on" : "off");
++	} else if (strncmp(c, "jack usage ", 11) == 0 && strlen(c) == 16 && c[13] == ' ') {     /* "jack usage PP UU", hex: what the button sends */
++		extern uint32_t sweet_hid_cable;
++		uint32_t v = 0;
++		for (unsigned i = 11; i < 16; i++) {
++			if (i != 13) {
++				v = v << 4 | (uint32_t)(c[i] <= '9' ? c[i] - '0' : (c[i] | 32) - 'a' + 10);
++			}
++		}
++		sweet_hid_cable = (v & 0xff00) << 8 | (v & 0xff);
++		snprintf(out, n, "page 0x%x, usage 0x%x", sweet_hid_cable >> 16, sweet_hid_cable & 0xffff);
++	} else if (strcmp(c, "jack press") == 0) {      /* the button, from the PC */
++		sweet_hid_key(4, 1);
++		ud_sleep_ms(120);
++		sweet_hid_key(4, 0);
++		snprintf(out, n, "pressed");
+ 	} else if (strcmp(c, "jack button 0") == 0 || strcmp(c, "jack button 1") == 0) {
+ 		jack_btn = c[12] == '1';
+ 		snprintf(out, n, "ok");
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -329,7 +329,7 @@
+ 	OSDeclareDefaultStructors(SweetHIDButtons);
+ public:
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+-	void key(UInt32 usage, bool down);
++	void key(UInt32 usage, bool down, UInt32 page = kHIDPage_Consumer);
+ protected:
+ 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Consumer; }
+ 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Csmr_ConsumerControl; }
+@@ -398,12 +398,12 @@
+ }
+ 
+ void
+-SweetHIDButtons::key(UInt32 usage, bool down)
+-{
+-	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), kHIDPage_Consumer, usage, down);
++SweetHIDButtons::key(UInt32 usage, bool down, UInt32 page)
++{
++	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), page, usage, down);
+ 
+ 	if (event) {
+-		IOLog("SWEET HID: key 0x%x %s (%u clients)\n", (unsigned)usage, down ? "down" : "up",
++		IOLog("SWEET HID: key 0x%x/0x%x %s (%u clients)\n", (unsigned)page, (unsigned)usage, down ? "down" : "up",
+ 		    _clients ? _clients->getCount() : 0);
+ 		dispatchEvent(event);
+ 		event->release();
+@@ -552,6 +552,10 @@
+ 	collection->release();
+ }
+ 
++/* 0358: what the button on the headphone cable sends, page << 16 | usage: the telephone's hook, which iOS also takes in calls */
++extern "C" uint32_t sweet_hid_cable;
++uint32_t sweet_hid_cable = 0x000b0021;
++
+ /* key: 0 power (side button), 1 volume up, 2 volume down, 3 home */
+ extern "C" void
+ sweet_hid_key(int key, int down)
+@@ -559,10 +563,11 @@
+ 	static const UInt32 usages[] = {
+ 		kHIDUsage_Csmr_Power, kHIDUsage_Csmr_VolumeIncrement,
+ 		kHIDUsage_Csmr_VolumeDecrement, kHIDUsage_Csmr_Menu,
+-		kHIDUsage_Csmr_PlayOrPause,     /* 0356: the button on the headphone cable */
+ 	};
+ 
+-	if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {
++	if (gSweetButtons && key == 4) {
++		gSweetButtons->key(sweet_hid_cable & 0xffff, down != 0, sweet_hid_cable >> 16);
++	} else if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {
+ 		gSweetButtons->key(usages[key], down != 0);
+ 	}
+ }

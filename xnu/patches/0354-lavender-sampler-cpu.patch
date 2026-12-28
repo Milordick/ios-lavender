@@ -1,0 +1,40 @@
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -995,6 +995,7 @@
+  * pointer backtrace of every thread of a task, from the saved user state.
+  */
+ void sweet_sample_task(const char *name, int pid, task_t task);
++extern void bsd_getthreadname(void *uth, char *buffer);
+ 
+ void
+ sweet_sample_task(const char *name, int pid, task_t task)
+@@ -1024,8 +1025,12 @@
+ 		fp = get_saved_state_fp(ss);
+ 		n = snprintf(line, sizeof(line), "SMP %s t%d pc 0x%llx lr 0x%llx sp 0x%llx bt", name, tn++,
+ 		    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss));
+-		for (int i = 0; i < 16 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
++		for (int i = 0; i < 64 && fp != 0 && (fp & 7) == 0; i++) {
+ 			uint64_t frame[2];
++			if (n >= (int)sizeof(line) - 20) {      /* 0354: deep ones take several lines */
++				printf("%s\n", line);
++				n = snprintf(line, sizeof(line), "SMP %s t%d more", name, tn - 1);
++			}
+ 			if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
+ 				break;
+ 			}
+@@ -1036,6 +1041,14 @@
+ 			fp = frame[0];
+ 		}
+ 		printf("%s\n", line);
++		time_value_t user = { 0, 0 }, sys = { 0, 0 };   /* 0354: what it has used so far, and its name */
++		char tname[64] = { 0 };                         /* MAXTHREADNAMESIZE */
++		thread_read_times(thread, &user, &sys, NULL);
++		if (get_bsdthread_info(thread) != NULL) {
++			bsd_getthreadname(get_bsdthread_info(thread), tname);
++		}
++		printf("SMP %s t%d id %llu cpu user %d ms kernel %d ms state 0x%x %s\n", name, tn - 1, thread->thread_id,
++		    user.seconds * 1000 + user.microseconds / 1000, sys.seconds * 1000 + sys.microseconds / 1000, thread->state, tname);
+ 	}
+ 	task_unlock(task);
+ }

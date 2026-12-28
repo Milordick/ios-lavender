@@ -1,0 +1,35 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -752,8 +752,7 @@
+  * (amfi_check_dyld_policy_self/_for_pid: in {u64 flags, user u64 *out}) is
+  * answered: bit 8 of the output for the programs named in boot-arg sweetstderr,
+  * which libsystem_trace requires before it honours OS_ACTIVITY_DT_MODE and the
+- * other stderr switches (0212); 0 (no dyld env vars) for everyone else, which is
+- * what a failed call meant to dyld before. Other calls: ENOPOLICY, as before.
++ * other stderr switches (0212); bit 0 (0359) for everyone, no dyld env vars. Other calls: ENOPOLICY, as before.
+  */
+ extern int sweet_dt_lists(const char *path, const char *prop, const char *name);        /* SweetBaseband.cpp (0341) */
+ extern int sweet_stderr_wanted(const char *name);       /* bsd/kern/sys_generic.c (0212) */
+@@ -766,7 +765,11 @@
+ 		uint64_t out;
+ 	} a;
+ 	char name[32];
+-	uint64_t answer = 0;
++	/*
++	 * 0359: bit 0, "@" paths (@rpath, @loader_path, @executable_path), for everybody, as on iPhones: apps with
++	 * frameworks of their own need it. Without it dyld ends them: Music (MusicApplication), Books' widget (BookCore).
++	 */
++	uint64_t answer = 1ULL << 0;
+ 	int error;
+ 
+ 	if (call == 95) {
+@@ -812,7 +815,7 @@
+ 	}
+ 	strlcpy(name, proc_best_name(p), sizeof(name));   /* 0236 */
+ 	if (sweet_stderr_wanted(name)) {
+-		answer = 1ULL << 8;
++		answer |= 1ULL << 8;
+ 		printf("SWEET AMFI: dyld policy %#llx for %s (os_log to stderr)\n", answer, name);
+ 	}
+ 	/*

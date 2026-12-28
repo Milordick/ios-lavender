@@ -1,0 +1,200 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1585,6 +1585,13 @@
+ 	}
+ }
+ 
++/*
++ * 0356: the host resets the bus and then does not get as far as a configuration (Windows: "device not recognised"): off
++ * the bus and back, 10 s after the first such reset; after each try that did not help twice as long, up to 80 s.
++ */
++static uint64_t ud_reset_at;
++static uint32_t ud_tries;
++
+ static void
+ ud_event(uint32_t ev)
+ {
+@@ -1593,6 +1600,9 @@
+ 		if (type == 1) {        /* USB reset */
+ 			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
+ 			printf("SWEET USB: bus reset\n");
++			if (ud_reset_at == 0) {
++				ud_reset_at = sa_in_ms(10000u << MIN(ud_tries, 3u));
++			}
+ 			ud_unconfigure();
+ 			if (ud.state != EP0_SETUP) {    /* a control transfer was cut off */
+ 				ud_end_transfer(0);
+@@ -1743,6 +1753,16 @@
+ 			ud.want = 0;
+ 		}
+ 		if (ud.iphone != (ud.want != 0)) {
++			ud_reset_at = 0;
++			ud_switch();
++		}
++		if (ud.configured) {
++			ud_reset_at = 0;
++			ud_tries = 0;
++		} else if (ud_reset_at != 0 && mach_absolute_time() > ud_reset_at) {
++			ud_tries++;
++			printf("SWEET USB: no configuration after a reset, try %u: off the bus and back (ep0 state %d)\n", ud_tries, (int)ud.state);
++			ud_reset_at = 0;
+ 			ud_switch();
+ 		}
+ 		uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
+@@ -2197,7 +2217,7 @@
+ static volatile uint32_t snd_route;
+ static bool ear_hold, ear_good;
+ static bool ear_hp;             /* 0335: the path goes to the headphone jack, not to the earpiece */
+-static volatile int hp_vol = -30;       /* dB, in the digital codec */
++static volatile int hp_vol = 0;         /* dB, in the digital codec; 0356: as Android and as heard by ear, -30 before */
+ static volatile bool jack_on = true;
+ static volatile uint32_t jack_in;       /* 0336: 1 = a plug is in */
+ static void jack_tick(void);
+@@ -5459,6 +5479,77 @@
+ 	return jack_in;
+ }
+ 
++/*
++ * 0356: the button on the cable. A small current goes through the cable's microphone (wcd_enable_curr_micbias, WCD_MBHC_EN_CS);
++ * 0xf158 has one bit per threshold the voltage is above: 0 = shorted, the button; also 0 all the time without a microphone.
++ * Thresholds as this phone's kernel has them: 75, 225, 450, 500, 500 mV (100 mV << 5 | 12 mV << 2).
++ */
++extern void sweet_hid_key(int key, int down);
++static volatile bool jack_btn = true, jack_say;
++static uint32_t jack_mic;               /* 1 = the plug has a microphone */
++static uint32_t jack_presses;
++
++static void
++jack_button(bool in)
++{
++	static const struct ear_reg on[] = {
++		{ 0xf153, 0xfc, 0x18 }, { 0xf154, 0xfc, 0x48 }, { 0xf155, 0xfc, 0x90 }, { 0xf156, 0xff, 0xa2 }, { 0xf157, 0xfc, 0xa0 },
++		{ 0xf144, 0xc0, 0x00 }, { 0xf151, 0xf0, 0xb0 },
++	}, off[] = {
++		{ 0xf151, 0xf0, 0x00 },
++	};
++	static bool ready, down;
++	static uint64_t since;
++	static uint32_t same;
++	static uint8_t last = 0xff, said = 0xff;
++	uint8_t v = 0;
++	if (!in || !jack_btn) {
++		if (down) {
++			down = false;
++			sweet_hid_key(4, 0);
++		}
++		if (ready) {
++			ready = false;
++			jack_mic = 0;
++			(void)EAR_REGS(off);
++		}
++		return;
++	}
++	if (!ready) {
++		int e = EAR_REGS(on);
++		ready = true;
++		since = sa_in_ms(700);
++		same = 0;
++		last = said = 0xff;
++		printf("SWEET JACK: button detector on (%d)\n", e);
++		return;
++	}
++	if (mach_absolute_time() < since || lavender_codec_read(0xf158, &v) != 0) {
++		return;
++	}
++	same = v == last ? same + 1 : 0;
++	last = v;
++	if (jack_say && v != said) {
++		uint8_t z = 0;
++		said = v;
++		(void)lavender_codec_read(0xf159, &z);
++		printf("SWEET JACK: button value %02x, plug %02x\n", v, z);
++	}
++	if (same == 0) {                                /* counts when it is read twice */
++		return;
++	}
++	if (v != 0 && jack_mic == 0 && same > 10) {
++		jack_mic = 1;
++		printf("SWEET JACK: the cable has a microphone (%02x)\n", v);
++	}
++	if (jack_mic != 0 && down != (v == 0)) {
++		down = v == 0;
++		jack_presses += down;
++		printf("SWEET JACK: button %s\n", down ? "down" : "up");
++		sweet_hid_key(4, down);
++	}
++}
++
+ static void
+ jack_tick(void)
+ {
+@@ -5475,7 +5566,7 @@
+ 	if (!jack_on || !afe_go || !mic_steady() || !ear_steady() || mach_absolute_time() < next) {
+ 		return;
+ 	}
+-	next = sa_in_ms(50);
++	next = sa_in_ms(jack_in ? 20 : 50);
+ 	if (up == 0) {
+ 		e = lavender_codec_open();
+ 		e = e ? e : codec_reset_once();
+@@ -5495,6 +5586,7 @@
+ 		wakeup(&jack_chan);
+ 	}
+ 	seen = in;
++	jack_button(in && jack_in);
+ }
+ 
+ static void
+@@ -6044,7 +6136,39 @@
+ 		    vc.step, vc.failed ? ", failed" : "", snd_route == 0 ? "speaker" : snd_route == 1 ? "earpiece" : "headphones",
+ 		    vc.mute ? "off" : "on", ear_step, sa.step, mic.step, amp_level_set, vc_vol_set, vc_vol_status);
+ 	} else if (strcmp(c, "jack") == 0) {            /* 0335 */
+-		snprintf(out, n, "headphone jack: %s", jack_in ? "plugged in" : "empty");
++		snprintf(out, n, "headphone jack: %s, %s, button pressed %u times", jack_in ? "plugged in" : "empty",
++		    jack_mic ? "with a microphone" : "no microphone seen", jack_presses);
++	} else if (strcmp(c, "jack say 0") == 0 || strcmp(c, "jack say 1") == 0) {      /* 0356: each new button value in the log */
++		jack_say = c[9] == '1';
++		snprintf(out, n, "ok");
++	} else if (strcmp(c, "jack button 0") == 0 || strcmp(c, "jack button 1") == 0) {
++		jack_btn = c[12] == '1';
++		snprintf(out, n, "ok");
++	} else if (strncmp(c, "jack reg ", 9) == 0) {   /* 0356: "jack reg ADDRESS [MASK VALUE]" (hex): bias, detector, microphone inputs */
++		uint32_t v[3] = { 0, 0, 0 }, k = 0;
++		uint8_t was = 0, now = 0;
++		int e;
++		for (const char *p = c + 9; *p != 0 && k < 3; k++) {
++			while (*p == ' ') {
++				p++;
++			}
++			if (sweet_hex(*p) < 0) {
++				break;
++			}
++			for (; sweet_hex(*p) >= 0; p++) {
++				v[k] = v[k] << 4 | (uint32_t)sweet_hex(*p);
++			}
++		}
++		if (!((v[0] >= 0xf046 && v[0] <= 0xf053) || (v[0] >= 0xf140 && v[0] <= 0xf167)) || v[1] > 0xff || v[2] > 0xff || k == 0 || k == 2) {
++			snprintf(out, n, "no: f046 to f053, f140 to f167");
++			return;
++		}
++		e = lavender_codec_read(v[0], &was);
++		if (k == 3) {
++			e |= lavender_codec_bits(v[0], (uint8_t)v[1], (uint8_t)v[2]);
++		}
++		e |= lavender_codec_read(v[0], &now);
++		snprintf(out, n, "%04x: %02x -> %02x (%d)", v[0], was, now, e);
+ 	} else if (strncmp(c, "hpvol ", 6) == 0 && c[6] >= '0' && c[6] <= '6' && c[7] >= '0' && c[7] <= '9' && c[8] == 0) {
+ 		hp_vol = -((c[6] - '0') * 10 + c[7] - '0');
+ 		snprintf(out, n, "headphones: %d dB from the next start on", hp_vol);
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -559,6 +559,7 @@
+ 	static const UInt32 usages[] = {
+ 		kHIDUsage_Csmr_Power, kHIDUsage_Csmr_VolumeIncrement,
+ 		kHIDUsage_Csmr_VolumeDecrement, kHIDUsage_Csmr_Menu,
++		kHIDUsage_Csmr_PlayOrPause,     /* 0356: the button on the headphone cable */
+ 	};
+ 
+ 	if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {

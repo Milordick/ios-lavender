@@ -1,0 +1,40 @@
+diff --git a/bsd/dev/sweet_bt.c b/bsd/dev/sweet_bt.c
+--- a/bsd/dev/sweet_bt.c
++++ b/bsd/dev/sweet_bt.c
+@@ -62,7 +62,7 @@
+ 
+ static struct {
+ 	bool dt, on, raw, irq, op_done, flow;
+-	uint32_t uart[2], spi, gicd_pa, gcc[5], pins[16], npins, speeds[40], nspeeds, rpm[32], nrpm, forgive[8], nforgive, claim[8], nclaim, debug_handle;
++	uint32_t uart[2], spi, gicd_pa, gcc[5], pins[16], npins, speeds[40], nspeeds, rpm[32], nrpm, forgive[8], nforgive, claim[8], nclaim, unknown_bytes, debug_handle;
+ 	volatile uint32_t *u, *gcc_va, *gicd;
+ 	lck_grp_t *grp;
+ 	lck_mtx_t *mtx;
+@@ -718,11 +718,17 @@
+ {
+ 	const uint8_t *p = bt.as;
+ 	if (p[0] == 1 && (p[2] >> 2) == 0x3f) {         /* a maker's own command, not of this chip's maker: "unknown command" */
+-		uint8_t a[7] = { 4, 0x0e, 4, 1, p[1], p[2], 1 };
++		/* 0367: with data: bluetoothd drops some answers without, whatever the status, and waits until it gives up */
++		uint8_t a[7 + 32] = { 4, 0x0e, 4, 1, p[1], p[2], 1 };
++		uint32_t more = bt.unknown_bytes > 32 ? 32 : bt.unknown_bytes;
++		a[2] = (uint8_t)(4 + more);
++		if (more > 0 && p[3] > 0) {
++			a[7] = p[4];                    /* which of the maker's commands under one number */
++		}
+ 		if (bt.n_vendor++ < 60) {
+ 			printf("SWEET BT: maker's command %02x%02x, %u bytes: answered here\n", p[2], p[1], p[3]);
+ 		}
+-		return bt_put(K_BACK, a, sizeof(a));
++		return bt_put(K_BACK, a, 7 + more);
+ 	}
+ 	return bt_put(K_HCI, bt.as, bt.asn);
+ }
+@@ -841,6 +847,7 @@
+ 	bt.nspeeds = bt_words(e, "uart-speeds", bt.speeds, 40);
+ 	bt.nforgive = bt_words(e, "forgive-commands", bt.forgive, 8);
+ 	bt.nclaim = bt_words(e, "claim-commands", bt.claim, 8);
++	(void)bt_words(e, "unknown-command-bytes", &bt.unknown_bytes, 1);
+ 	if (bt_words(e, "debug-handle", &bt.debug_handle, 1) == 0) {
+ 		bt.debug_handle = ~0u;
+ 	}

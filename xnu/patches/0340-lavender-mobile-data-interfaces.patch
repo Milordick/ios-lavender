@@ -1,0 +1,352 @@
+lavender: pdp_ip network interfaces over the IPA (mobile data)
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -197,6 +197,7 @@
+ bsd/net/kpi_interfacefilter.c	optional networking
+ bsd/net/net_str_id.c			optional networking
+ bsd/net/if_utun.c			optional networking
++bsd/dev/sweet_pdp.c			optional networking
+ bsd/net/if_ipsec.c			optional ipsec
+ bsd/net/necp.c				optional necp
+ bsd/net/necp_client.c		optional necp
+--- /dev/null
++++ b/bsd/dev/sweet_pdp.c
+@@ -0,0 +1,191 @@
++/*
++ * 0340: pdp_ip0 and up, the cellular network interfaces: raw IP to and from the modem through the IPA
++ * (iokit/Kernel/arm/TopazModem.cpp). Interface N carries the packets of QMAP channel N + 1. Addresses, routes
++ * and which connection uses which channel are user space's business; nothing about the network is known here.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/sockio.h>
++#include <sys/socket.h>
++#include <net/if.h>
++#include <net/if_types.h>
++#include <net/bpf.h>
++#include <net/kpi_interface.h>
++#include <net/kpi_protocol.h>
++
++#define PDP_MAX     8
++#define PDP_MTU     1500
++
++extern int sweet_ipa_tx(uint32_t mux, uint32_t len, void (*copy)(void *ctx, void *dst, uint32_t len), void *ctx);
++int sweet_pdp_create(uint32_t n);
++void sweet_pdp_input(uint32_t mux, const void *d, uint32_t len);
++
++static ifnet_t pdp_if[PDP_MAX];
++
++static void
++pdp_copy(void *ctx, void *dst, uint32_t len)
++{
++	(void)mbuf_copydata((mbuf_t)ctx, 0, len, dst);
++}
++
++static errno_t
++pdp_output(ifnet_t ifp, mbuf_t m)
++{
++	uint32_t len = (uint32_t)mbuf_pkthdr_len(m);
++
++	bpf_tap_out(ifp, DLT_RAW, m, NULL, 0);
++	if (len == 0 || sweet_ipa_tx(ifnet_unit(ifp) + 1, len, pdp_copy, m) != 0) {
++		(void)ifnet_stat_increment_out(ifp, 0, 0, 1);
++	} else {
++		(void)ifnet_stat_increment_out(ifp, 1, len, 0);
++	}
++	mbuf_freem(m);
++	return 0;
++}
++
++static errno_t
++pdp_demux(ifnet_t ifp __unused, mbuf_t m, char *header __unused, protocol_family_t *proto)
++{
++	uint8_t v = mbuf_len(m) != 0 ? *(uint8_t *)mbuf_data(m) >> 4 : 0;
++
++	if (v != 4 && v != 6) {
++		return ENOENT;
++	}
++	*proto = v == 4 ? PF_INET : PF_INET6;
++	return 0;
++}
++
++static errno_t
++pdp_add_proto(ifnet_t ifp __unused, protocol_family_t proto, const struct ifnet_demux_desc *desc __unused, u_int32_t n __unused)
++{
++	return proto == PF_INET || proto == PF_INET6 ? 0 : ENOPROTOOPT;
++}
++
++static errno_t
++pdp_del_proto(ifnet_t ifp __unused, protocol_family_t proto __unused)
++{
++	return 0;
++}
++
++static errno_t
++pdp_proto_input(ifnet_t ifp, protocol_family_t proto, mbuf_t m, char *header __unused)
++{
++	if (proto_input(proto, m) != 0) {
++		mbuf_freem(m);
++		(void)ifnet_stat_increment_in(ifp, 0, 0, 1);
++	}
++	return 0;
++}
++
++static errno_t
++pdp_attach_proto(ifnet_t ifp, protocol_family_t proto)
++{
++	struct ifnet_attach_proto_param p;
++
++	bzero(&p, sizeof(p));
++	p.input = pdp_proto_input;
++	errno_t e = ifnet_attach_protocol(ifp, proto, &p);
++	return e == EEXIST ? 0 : e;
++}
++
++static errno_t
++pdp_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
++{
++	switch (cmd) {
++	case SIOCSIFMTU: {
++		int mtu = ((struct ifreq *)data)->ifr_mtu;
++		return mtu < 576 || mtu > PDP_MTU ? EINVAL : ifnet_set_mtu(ifp, (u_int32_t)mtu);
++	}
++	case SIOCSIFADDR:
++	case SIOCAIFADDR:
++	case SIOCSIFFLAGS:
++	case SIOCADDMULTI:
++	case SIOCDELMULTI:
++		return 0;
++	default:
++		return EOPNOTSUPP;
++	}
++}
++
++static void
++pdp_detach(ifnet_t ifp __unused)
++{
++}
++
++int
++sweet_pdp_create(uint32_t n)
++{
++	struct ifnet_init_eparams init;
++	char id[24];
++	uint32_t up = 0;
++
++	(void)proto_register_plumber(PF_INET, IFNET_FAMILY_CELLULAR, pdp_attach_proto, NULL);
++	(void)proto_register_plumber(PF_INET6, IFNET_FAMILY_CELLULAR, pdp_attach_proto, NULL);
++	for (uint32_t i = 0; i < n && i < PDP_MAX; i++) {
++		ifnet_t ifp = NULL;
++		snprintf(id, sizeof(id), "sweet-pdp-%u", i);
++		bzero(&init, sizeof(init));
++		init.ver = IFNET_INIT_CURRENT_VERSION;
++		init.len = sizeof(init);
++		init.flags = IFNET_INIT_LEGACY;
++		init.uniqueid = id;
++		init.uniqueid_len = (u_int32_t)strlen(id);
++		init.name = "pdp_ip";
++		init.unit = i;
++		init.family = IFNET_FAMILY_CELLULAR;
++		init.type = IFT_CELLULAR;
++		init.output = pdp_output;
++		init.demux = pdp_demux;
++		init.add_proto = pdp_add_proto;
++		init.del_proto = pdp_del_proto;
++		init.ioctl = pdp_ioctl;
++		init.detach = pdp_detach;
++		if (ifnet_allocate_extended(&init, &ifp) != 0) {
++			break;
++		}
++		(void)ifnet_set_mtu(ifp, PDP_MTU);
++		(void)ifnet_set_hdrlen(ifp, 0);
++		(void)ifnet_set_addrlen(ifp, 0);
++		(void)ifnet_set_flags(ifp, IFF_POINTOPOINT | IFF_MULTICAST, 0xffff);
++		if (ifnet_attach(ifp, NULL) != 0) {
++			(void)ifnet_release(ifp);
++			break;
++		}
++		bpfattach(ifp, DLT_RAW, 0);
++		(void)ifnet_set_flags(ifp, IFF_RUNNING, IFF_RUNNING);
++		pdp_if[i] = ifp;
++		up++;
++	}
++	return (int)up;
++}
++
++void
++sweet_pdp_input(uint32_t mux, const void *d, uint32_t len)
++{
++	ifnet_t ifp = mux >= 1 && mux <= PDP_MAX ? pdp_if[mux - 1] : NULL;
++	struct ifnet_stat_increment_param st;
++	mbuf_t m = NULL;
++
++	if (ifp == NULL || len == 0 || len > MCLBYTES) {
++		return;
++	}
++	bzero(&st, sizeof(st));
++	if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) != 0 || mbuf_mclget(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) != 0 ||
++	    mbuf_maxlen(m) < len) {
++		if (m != NULL) {
++			mbuf_freem(m);
++		}
++		(void)ifnet_stat_increment_in(ifp, 0, 0, 1);
++		return;
++	}
++	memcpy(mbuf_data(m), d, len);
++	mbuf_setlen(m, len);
++	mbuf_pkthdr_setlen(m, len);
++	(void)mbuf_pkthdr_setrcvif(m, ifp);
++	mbuf_pkthdr_setheader(m, mbuf_data(m));
++	bpf_tap_in(ifp, DLT_RAW, m, NULL, 0);
++	st.packets_in = 1;
++	st.bytes_in = len;
++	(void)ifnet_input(ifp, m, &st);
++}
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -6540,7 +6540,7 @@
+ /* 0339: where it is and how its memory is split come from the device tree (/sweet-ipa, tools/mkadt.py) */
+ #define IPA_SRAM_OFF        0x5000u
+ static uint64_t ipa_dt_reg[4];                  /* registers, size, BAM, size */
+-static uint32_t ipa_dt_sid[4], ipa_dt_nsid, ipa_dt_clk[3], ipa_dt_pipe[4], ipa_map[15];
++static uint32_t ipa_dt_sid[4], ipa_dt_nsid, ipa_dt_clk[3], ipa_dt_pipe[4], ipa_dt_nif, ipa_map[15];
+ #define IPA_V4_FLT          ipa_map[0]
+ #define IPA_V6_FLT          ipa_map[1]
+ #define IPA_FLT_SIZE        ipa_map[2]
+@@ -6603,6 +6603,10 @@
+ static uint32_t ipa_restr, ipa_cl_node, ipa_cl_port;
+ static uint32_t ipa_lan_n, ipa_wrx_n;
+ static uint64_t ipa_wrx_bytes;
++static IOSimpleLock *ipa_tx_lock;
++static uint32_t ipa_tx_n, ipa_tx_full, ipa_qmap_cmds;
++extern "C" int sweet_pdp_create(uint32_t n);
++extern "C" void sweet_pdp_input(uint32_t mux, const void *d, uint32_t len);
+ 
+ static bool
+ ipa_pipe_start(struct ipa_pipe *p, uint32_t ep, uint32_t n, uint32_t bufsz, bool to_apps)
+@@ -6688,6 +6692,7 @@
+ 		LOG("ipa: not in the device tree");
+ 		return false;
+ 	}
++	(void)ipa_dt(e, "network-interfaces", &ipa_dt_nif, sizeof(ipa_dt_nif));
+ 	ipa_dt_nsid = ipa_dt(e, "smmu-streams", ipa_dt_sid, sizeof(ipa_dt_sid)) / 4;
+ 	bool ok = ipa_dt(e, "reg", ipa_dt_reg, sizeof(ipa_dt_reg)) == sizeof(ipa_dt_reg) &&
+ 	    ipa_dt(e, "rpm-clock", ipa_dt_clk, sizeof(ipa_dt_clk)) == sizeof(ipa_dt_clk) &&
+@@ -6812,7 +6817,11 @@
+ 	    !ipa_pipe_start(&ipa_wtx, IPA_EP_WAN_TX, 256, 2048, false)) {
+ 		return;
+ 	}
++	if ((ipa_tx_lock = IOSimpleLockAlloc()) == NULL) {
++		return;
++	}
+ 	ipa_ok = true;
++	LOG("ipa: %d of %u network interfaces", sweet_pdp_create(ipa_dt_nif), ipa_dt_nif);
+ 	LOG("ipa: ready, pool used %llu KB", (unsigned long long)(pool_used >> 10));
+ }
+ 
+@@ -6898,14 +6907,87 @@
+ 	}
+ }
+ 
++
++/* 0340: one frame to the modem behind a QMAP header {pad, channel, length with pad, big-endian} */
++static int
++ipa_tx(uint8_t first, uint8_t mux, uint32_t len, void (*copy)(void *ctx, void *dst, uint32_t len), void *ctx)
++{
++	struct ipa_pipe *p = &ipa_wtx;
++	uint32_t pad = (4 - (len & 3)) & 3, total = len + pad;
++	if (!ipa_ok || len == 0 || 4 + total > p->bufsz) {
++		return EINVAL;
++	}
++	IOSimpleLockLock(ipa_tx_lock);
++	uint32_t i = p->tail, nx = (i + 1) % p->n;
++	if (nx == ipa_pipe_pos(p)) {
++		ipa_tx_full++;
++		IOSimpleLockUnlock(ipa_tx_lock);
++		return ENOBUFS;
++	}
++	uint8_t *b = p->buf + (uint64_t)i * p->bufsz;
++	b[0] = (uint8_t)(first | pad);
++	b[1] = mux;
++	b[2] = (uint8_t)(total >> 8);
++	b[3] = (uint8_t)total;
++	copy(ctx, b + 4, len);
++	bzero(b + 4 + len, pad);
++	p->d[i].addr = (uint32_t)(p->buf_pa + (uint64_t)i * p->bufsz);
++	p->d[i].size = (uint16_t)(4 + total);
++	p->d[i].flags = BD_EOT | BD_INT;
++	p->tail = nx;
++	w32(ipa_bam, BAM_P(p->ep, BAM_P_EVNT_REG), nx * 8);
++	ipa_tx_n++;
++	IOSimpleLockUnlock(ipa_tx_lock);
++	return 0;
++}
++
++extern "C" int
++sweet_ipa_tx(uint32_t mux, uint32_t len, void (*copy)(void *ctx, void *dst, uint32_t len), void *ctx)
++{
++	return ipa_tx(0, (uint8_t)mux, len, copy, ctx);
++}
++
++static void
++ipa_copy(void *ctx, void *dst, uint32_t len)
++{
++	memcpy(dst, ctx, len);
++}
++
++/* what the modem sent: QMAP frames one after the other; bit 7 marks a command (flow control), to be acknowledged */
++static void
++ipa_wan_in(const uint8_t *b, uint32_t len)
++{
++	while (len >= 4) {
++		uint32_t pad = b[0] & 0x3F, n = (uint32_t)b[2] << 8 | b[3];
++		if (n == 0 || n > len - 4 || pad >= n) {
++			return;
++		}
++		if (b[0] & 0x80) {
++			uint8_t c[64];
++			uint32_t l = MIN(n - pad, (uint32_t)sizeof(c));
++			memcpy(c, b + 4, l);
++			ipa_qmap_cmds++;
++			if (l >= 8 && (c[1] & 3) == 0) {
++				c[1] = (uint8_t)((c[1] & ~3) | 1);
++				(void)ipa_tx(0x80, b[1], l, ipa_copy, c);
++			}
++		} else {
++			sweet_pdp_input(b[1], b + 4, n - pad);
++		}
++		b += 4 + n;
++		len -= 4 + n;
++	}
++}
++
+ static uint32_t
+ ipa_drain(struct ipa_pipe *p, uint64_t *bytes)
+ {
+ 	uint32_t pos = ipa_pipe_pos(p), n = 0;
+ 	while (p->head != pos) {
+-		uint32_t len = p->d[p->head].size;
++		uint32_t len = MIN((uint32_t)p->d[p->head].size, p->bufsz);
+ 		if (bytes != NULL) {
+ 			*bytes += len;
++			ipa_wan_in(p->buf + (uint64_t)p->head * p->bufsz, len);
+ 		}
+ 		p->head = (p->head + 1) % p->n;
+ 		/* the one slot always left empty is filled again */
+@@ -6930,10 +7012,10 @@
+ 	}
+ 	ipa_lan_n += ipa_drain(&ipa_lan, NULL);
+ 	ipa_wrx_n += ipa_drain(&ipa_wrx, &ipa_wrx_bytes);
+-	if (ms % 10000 == 0 && said != ipa_lan_n + ipa_wrx_n) {
+-		said = ipa_lan_n + ipa_wrx_n;
+-		LOG("t=%u ms: ipa: from the modem %u packets, %llu bytes; unrouted %u", ms, ipa_wrx_n,
+-		    (unsigned long long)ipa_wrx_bytes, ipa_lan_n);
++	if (ms % 10000 == 0 && said != ipa_lan_n + ipa_wrx_n + ipa_tx_n) {
++		said = ipa_lan_n + ipa_wrx_n + ipa_tx_n;
++		LOG("t=%u ms: ipa: from the modem %u buffers, %llu bytes, %u commands; to it %u packets (%u taken, %u refused); unrouted %u",
++		    ms, ipa_wrx_n, (unsigned long long)ipa_wrx_bytes, ipa_qmap_cmds, ipa_tx_n, ipa_pipe_pos(&ipa_wtx), ipa_tx_full, ipa_lan_n);
+ 	}
+ }
+ 

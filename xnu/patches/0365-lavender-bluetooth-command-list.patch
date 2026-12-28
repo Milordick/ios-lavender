@@ -1,0 +1,48 @@
+diff --git a/bsd/dev/sweet_bt.c b/bsd/dev/sweet_bt.c
+--- a/bsd/dev/sweet_bt.c
++++ b/bsd/dev/sweet_bt.c
+@@ -62,7 +62,7 @@
+ 
+ static struct {
+ 	bool dt, on, raw, irq, op_done, flow;
+-	uint32_t uart[2], spi, gicd_pa, gcc[5], pins[16], npins, speeds[40], nspeeds, rpm[32], nrpm, forgive[8], nforgive, debug_handle;
++	uint32_t uart[2], spi, gicd_pa, gcc[5], pins[16], npins, speeds[40], nspeeds, rpm[32], nrpm, forgive[8], nforgive, claim[8], nclaim, debug_handle;
+ 	volatile uint32_t *u, *gcc_va, *gicd;
+ 	lck_grp_t *grp;
+ 	lck_mtx_t *mtx;
+@@ -244,7 +244,11 @@
+ 		delay(1);
+ 	}
+ 	for (uint32_t i = 0; i + 2 <= bt.npins; i += 2) {       /* {address, function}: 2 mA, no pull */
+-		volatile uint32_t *p = (volatile uint32_t *)ml_io_map(bt.pins[i], 0x1000);
++		static volatile uint32_t *va[8];        /* 0365: once; a mapping is for good */
++		if (va[i / 2] == NULL) {
++			va[i / 2] = (volatile uint32_t *)ml_io_map(bt.pins[i], 0x1000);
++		}
++		volatile uint32_t *p = va[i / 2];
+ 		if (p != NULL) {
+ 			*p = (*p & ~0x3ffu) | (bt.pins[i + 1] << 2);
+ 		}
+@@ -365,6 +369,14 @@
+ 	} else if (p[0] == 4 && p[1] == 0x0f && n >= 7) {
+ 		st = &p[3];
+ 		op = p[5] | p[6] << 8;
++	}
++	/* 0365: the list of its commands: some more {byte, bits}, so that the stack sends them at all */
++	if (op == 0x1002 && *st == 0 && p[1] == 0x0e && n >= 7 + 64) {
++		for (uint32_t i = 0; i + 2 <= bt.nclaim; i += 2) {
++			if (bt.claim[i] < 64) {
++				p[7 + bt.claim[i]] |= (uint8_t)bt.claim[i + 1];
++			}
++		}
+ 	}
+ 	if (st == NULL || *st == 0) {
+ 		return;
+@@ -828,6 +840,7 @@
+ 	bt.npins = bt_words(e, "pins", bt.pins, 16);
+ 	bt.nspeeds = bt_words(e, "uart-speeds", bt.speeds, 40);
+ 	bt.nforgive = bt_words(e, "forgive-commands", bt.forgive, 8);
++	bt.nclaim = bt_words(e, "claim-commands", bt.claim, 8);
+ 	if (bt_words(e, "debug-handle", &bt.debug_handle, 1) == 0) {
+ 		bt.debug_handle = ~0u;
+ 	}
