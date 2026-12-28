@@ -1,0 +1,48 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0376: a program does without its inserted library when that is not on the card
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5290,6 +5290,25 @@
+ 	return error;
+ }
+ 
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* 0376: is the one library of a "DYLD_INSERT_LIBRARIES=/path" there? Other variables always are. */
++static bool
++sweet_inserted_there(const char *name, const char *var)
++{
++	static const char lib[] = "DYLD_INSERT_LIBRARIES=";
++	vnode_t vp = NULLVP;
++	if (strncmp(var, lib, sizeof(lib) - 1) != 0) {
++		return true;
++	}
++	if (vnode_lookup(var + sizeof(lib) - 1, 0, &vp, vfs_context_current()) == 0) {
++		vnode_put(vp);
++		return true;
++	}
++	printf("sweet: %s goes without %s: not there\n", name, var + sizeof(lib) - 1);
++	return false;
++}
++#endif
+ 
+ /*
+  * exec_copyout_strings
+@@ -5814,6 +5833,7 @@
+ 		 * 0342: launchd takes DYLD_ variables out of its jobs, so the programs in the device tree's /baseband
+ 		 * "sweet-inserted" (0341) get the one in "sweet-inserted-variable" here.
+ 		 * 0366: or their own: "sweet-var-" and the first characters of the name (property names have 31).
++		 * 0376: a library that is not on the card is left out: dyld would end the program for it.
+ 		 */
+ 		{
+ 			extern int sweet_dt_lists(const char *path, const char *prop, const char *name);
+@@ -5823,6 +5843,7 @@
+ 			if (sweet_dt_lists("IODeviceTree:/baseband", "sweet-inserted", base) &&
+ 			    (sweet_dt_string("IODeviceTree:/baseband", prop, var, sizeof(var)) ||
+ 			    sweet_dt_string("IODeviceTree:/baseband", "sweet-inserted-variable", var, sizeof(var))) &&
++			    sweet_inserted_there(base, var) &&
+ 			    imgp->ip_argspace >= new_ptr_size + (int)strlen(var) + 1 &&
+ 			    exec_add_user_string(imgp, CAST_USER_ADDR_T(var), UIO_SYSSPACE, TRUE) == 0) {
+ 				imgp->ip_argspace -= new_ptr_size;
