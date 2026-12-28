@@ -124,6 +124,16 @@ def memory_share_node():
     ])
 
 
+def gpu_speed_node():
+    """Kernel 0373: the GPU's and the memory's clock, {idle, busy}, and the GPU memories' timing (Android's gfx_mem_acc_corner)."""
+    return node('gpu-speed', [
+        ('AAPL,phandle', u32(0x47500100)),
+        ('core-mhz', u32(200, 600)),
+        ('memory-khz', u32(1000000, 1804000)),
+        ('mem-acc', u32(0x1fcf004, 0, 0)),
+    ])
+
+
 def usb_start_node():
     """USB without fastboot (kernel 0372): what the driver's cold start does, in triples {what, physical address, value}: 1 write,
     2 set bits, 3 clear bits, 4 wait for set, 5 wait for clear, 6 microseconds. The values are what fastboot leaves (boot498)."""
@@ -392,7 +402,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), usb_start_node(), bluetooth_node()] if lavender else [] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), usb_start_node(), gpu_speed_node(), bluetooth_node()] if lavender else [] if qemu else [ufs]))
 
 
 if __name__ == '__main__':
