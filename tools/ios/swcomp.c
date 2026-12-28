@@ -1098,6 +1098,7 @@ static const struct texfmt { uint8_t mtl, tfmt, swiz[4], cpp, srgb; } texfmts[] 
 	{ 90, TFMT5_10_10_10_2_UNORM, SW(X, Y, Z, W), 4, 0 },           /* RGB10A2Unorm */
 	{ 94, TFMT5_10_10_10_2_UNORM, SW(Z, Y, X, W), 4, 0 },           /* BGR10A2Unorm */
 	{ 115, TFMT5_16_16_16_16_FLOAT, SW(X, Y, Z, W), 8, 0 },         /* RGBA16Float */
+	{ 125, TFMT5_32_32_32_32_FLOAT, SW(X, Y, Z, W), 16, 0 },        /* RGBA32Float: Maps' route lines */
 	{ 20, TFMT5_16_UNORM, SW(X, ZERO, ZERO, ONE), 2, 0 },           /* R16Unorm */
 	{ 60, TFMT5_16_16_UNORM, SW(X, Y, ZERO, ONE), 4, 0 },           /* RG16Unorm */
 	{ 92, TFMT5_11_11_10_FLOAT, SW(X, Y, Z, ONE), 4, 0 },           /* RG11B10Float */

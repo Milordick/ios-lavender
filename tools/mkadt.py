@@ -124,6 +124,47 @@ def memory_share_node():
     ])
 
 
+def usb_start_node():
+    """USB without fastboot (kernel 0372): what the driver's cold start does, in triples {what, physical address, value}: 1 write,
+    2 set bits, 3 clear bits, 4 wait for set, 5 wait for clear, 6 microseconds. The values are what fastboot leaves (boot498)."""
+    W, S, C, UP, LOW, US = 1, 2, 3, 4, 5, 6
+    gcc, phy, dwc = 0x100000, 0xc012000, 0xa800000
+    off = [
+        (C, dwc + 0xc704, 1 << 31), (US, 0, 20000),                     # device controller stopped
+        (S, gcc + 0xf000, 1), (S, gcc + 0x12000, 1), (US, 0, 1000),     # controller and PHY held in reset
+    ] + [(C, gcc + r, 1) for r in (0xf008, 0xf00c, 0xf010, 0xf03c, 0x5018, 0x6a004)] + [
+        (US, 0, 1000), (S, gcc + 0xf004, 1), (LOW, gcc + 0xf004, 1 << 31), (C, gcc + 0x88018, 1), (US, 0, 20000),
+    ]
+    on = [
+        (C, gcc + 0xf004, 1), (UP, gcc + 0xf004, 1 << 31),              # power domain
+        (S, gcc + 0x88018, 3),                                          # PHY reference clock
+        (W, gcc + 0xf018, 0x109), (W, gcc + 0xf01c, 5), (W, gcc + 0xf020, 0xec), (W, gcc + 0xf024, 0xe7),
+        (S, gcc + 0xf014, 1), (LOW, gcc + 0xf014, 1),                   # master clock 120 MHz
+        (W, gcc + 0xf02c, 0x60e), (S, gcc + 0xf028, 1), (LOW, gcc + 0xf028, 1),         # utmi clock
+        (S, gcc + 0xf000, 1), (S, gcc + 0x12000, 1), (US, 0, 200), (C, gcc + 0xf000, 1), (C, gcc + 0x12000, 1), (US, 0, 200),
+        (S, gcc + 0xf008, 0xc221),
+    ] + [(S, gcc + r, 1) for r in (0xf00c, 0xf010, 0xf03c, 0x5018, 0x6a004)] + [
+        (LOW, gcc + r, 1 << 31) for r in (0xf008, 0xf00c, 0xf010, 0xf03c, 0x5018, 0x6a004)] + [
+        (W, 0x1fcb24c, 1),                                              # TCSR: the PHY's 1.8 V clamp open
+        (W, phy + 0xb4, 0x23), (US, 0, 10),                             # PHY off, its settings, on
+    ] + [(W, phy + r, v) for r, v in ((0x80, 0xf8), (0x84, 0x33), (0x88, 0x83), (0x8c, 0xc0), (0x08, 0x30), (0x0c, 0x79),
+                                      (0x10, 0x21), (0x9c, 0x14), (0x1c, 0x9f), (0x18, 0))] + [
+        (US, 0, 100), (W, phy + 0xb4, 0x22), (US, 0, 150), (C, phy + 0x04, 0x80), (US, 0, 200), (UP, phy + 0x38, 0x20),
+        # no SuperSpeed PHY: its clock comes from the USB 2 side
+        (S, dwc + 0xf8808, 0x100), (US, 0, 200), (S, dwc + 0xf8808, 0x9), (US, 0, 200), (C, dwc + 0xf8808, 0x100), (US, 0, 200),
+        (S, dwc + 0xc110, 1 << 11), (S, dwc + 0xc2c0, 1 << 31), (S, dwc + 0xc200, 1 << 31), (US, 0, 20000),
+        (C, dwc + 0xc2c0, 1 << 31), (C, dwc + 0xc200, 1 << 31), (US, 0, 20000), (C, dwc + 0xc110, 1 << 11), (US, 0, 1000),
+        (W, dwc + 0xc200, 0x2400), (W, dwc + 0xc110, 0x112000), (W, dwc + 0xc700, 0x4809b4),
+    ] + [(W, dwc + 0xc300 + 4 * i, v) for i, v in enumerate((66, 66 << 16 | 388, 454 << 16 | 388, 842 << 16 | 388, 1230 << 16 | 388))]
+    ldo = lambda kind, i, uv: (kind, i, 2, 0x6e657773, 1, 0x7675, uv)   # RPM: on, microvolts
+    return node('usb-start', [
+        ('AAPL,phandle', u32(0x55530100)),
+        ('rpm-requests', u32(*ldo(0x626f646c, 1, 925000), *ldo(0x616f646c, 10, 1800000), *ldo(0x626f646c, 7, 3088000))),
+        ('off', u32(*(v for t in off for v in t))),
+        ('on', u32(*(v for t in on for v in t))),
+    ])
+
+
 def bluetooth_node():
     """The Bluetooth half of the WCN3990 (kernel 0363, sweet_bt.c) and what bluetoothd reads: 1 = plain H4 packets, the speed."""
     ldo = lambda i, uv: (0x616f646c, i, 2, 0x6e657773, 1, 0x7675, uv)       # RPM "ldoa": on, microvolts
@@ -351,7 +392,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), bluetooth_node()] if lavender else [] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), usb_start_node(), bluetooth_node()] if lavender else [] if qemu else [ufs]))
 
 
 if __name__ == '__main__':
