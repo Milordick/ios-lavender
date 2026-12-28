@@ -105,8 +105,9 @@ def baseband_node():
     return node('baseband', [
         ('AAPL,phandle', u32(0x49504101)),
         ('sweet-clients', cstr('CommCenter')),          # may open SweetBaseband (kernel 0341) besides root
-        ('sweet-inserted', cstr('CommCenter')),         # gets this variable from the kernel (0342): launchd drops DYLD_ ones
+        ('sweet-inserted', cstr('CommCenter') + cstr('locationd')),      # get a variable from the kernel (0342): launchd drops DYLD_ ones
         ('sweet-inserted-variable', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-SweetBaseband.dylib')),
+        ('sweet-var-locationd', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-gpsmodel.dylib')),       # its own (0366)
     ])
 
 
@@ -127,6 +128,9 @@ def bluetooth_node():
         ('pins', u32(0x03510000, 1, 0x03511000, 1, 0x03512000, 1, 0x03513000, 1)),      # GPIO 16 to 19, function
         # baud, the UART's divider code, the clock's source and divider, M, N
         ('uart-speeds', u32(2400, 0x44, 0x2100, 96, 15625, 115200, 0xee, 0x2100, 96, 15625, 3000000, 0xff, 0x118, 0, 0)),
+        ('forgive-commands', u32(0x0c5b)),      # refused by the chip, fatal for bluetoothd: erroneous data reporting (calls)
+        ('claim-commands', u32(18, 0x0c)),      # and missing in its list of commands: {byte, bits}
+        ('debug-handle', u32(0xedc)),           # the firmware's own log comes as data of this connection
         ('rpm-requests', u32(*ldo(9, 1800000), *ldo(6, 1304000), *ldo(19, 3312000))),
     ])
 

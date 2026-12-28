@@ -2318,11 +2318,103 @@ va_trace(struct sg_device *d, int on)
 }
 
 /*
+ * "gnss1", "gnss0": locationd's own switch between its GPS interfaces: 1 = through com.apple.gpsd (sweet-gpsd serves it), 0 = the
+ * iPhone X's default, Apple's private modem messages, which this modem does not know. locationd starts again to read it.
+ */
+extern const void *const kCFBooleanTrue;
+extern const void *CFPreferencesCopyValue(const void *, const void *, const void *, const void *);
+static int
+gnss_stop(void)
+{
+	static int pids[2048];
+	char name[64];
+	int k = -1, n = proc_listallpids(pids, sizeof(pids));
+	for (int i = 0; i < n && i < 2048; i++) {
+		if (proc_name(pids[i], name, sizeof(name)) > 0 && strcmp(name, "locationd") == 0) {
+			k = kill(pids[i], 9);
+		}
+	}
+	return k;
+}
+
+static void
+gnss_show(struct sg_device *d, const void *dom, const void *key, const void *const *users)
+{
+	/* only this one key: the file has positions in it */
+	char t[160];
+	int v[3];
+	for (int u = 0; u < 3; u++) {
+		const void *o;
+		CFPreferencesSynchronize(dom, users[u], kCFPreferencesAnyHost);
+		o = CFPreferencesCopyValue(key, dom, users[u], kCFPreferencesAnyHost);
+		v[u] = o == 0 ? -1 : o == kCFBooleanTrue;
+	}
+	snprintf(t, sizeof(t), "mtldev: GPS through gpsd is now %d %d %d", v[0], v[1], v[2]);
+	sg_log(d, t);
+}
+
+static void
+gnss_switch(struct sg_device *d, char how)
+{
+	const uint32_t utf8 = 0x08000100;
+	const void *dom = CFStringCreateWithCString(0, "com.apple.locationd", utf8), *key = CFStringCreateWithCString(0, "UseNewGnssArchitecture", utf8);
+	const void *users[3] = { CFStringCreateWithCString(0, "mobile", utf8), kCFPreferencesCurrentUser, kCFPreferencesAnyUser };
+	char t[120];
+	int ok, k;
+	gnss_show(d, dom, key, users);
+	if (how != '0' && how != '1') {
+		return;
+	}
+	k = gnss_stop();        /* it writes the same file: stopped first, and again so that it reads the new value */
+	CFPreferencesSetValue(key, how == '1' ? kCFBooleanTrue : 0, dom, users[0], kCFPreferencesAnyHost);
+	ok = CFPreferencesSynchronize(dom, users[0], kCFPreferencesAnyHost);
+	usleep(1000000);
+	snprintf(t, sizeof(t), "mtldev: GPS through gpsd %c: saved %d; locationd stopped: %d %d", how, ok, k, gnss_stop());
+	sg_log(d, t);
+	usleep(8000000);
+	gnss_show(d, dom, key, users);
+}
+
+/* "peek NAME BASE ADDR ...": 8 bytes of a running program's memory at each address (hex; BASE = its header, from "gpu sample") */
+extern unsigned int mach_task_self_;
+extern int task_for_pid(unsigned int, int, unsigned int *);
+extern int mach_vm_read_overwrite(unsigned int, uint64_t, uint64_t, uint64_t, uint64_t *);
+extern unsigned long long strtoull(const char *, char **, int);
+
+static void
+peek(struct sg_device *d, const char *arg)
+{
+	static int pids[2048];
+	char want[40], name[64], t[160], *e;
+	int i = 0, pid = -1, n = proc_listallpids(pids, sizeof(pids)), kr;
+	unsigned int task = 0;
+	uint64_t base, a, v, got;
+	while (*arg > ' ' && i < 39) {
+		want[i++] = *arg++;
+	}
+	want[i] = 0;
+	for (i = 0; i < n && i < 2048; i++) {
+		if (proc_name(pids[i], name, sizeof(name)) > 0 && strcmp(name, want) == 0) {
+			pid = pids[i];
+		}
+	}
+	kr = task_for_pid(mach_task_self_, pid, &task);
+	snprintf(t, sizeof(t), "mtldev: peek %s: pid %d, task %d", want, pid, kr);
+	sg_log(d, t);
+	base = strtoull(arg, &e, 16) - 0x100000000ull;
+	for (arg = e; kr == 0 && (a = strtoull(arg, &e, 16)) != 0 && e != arg; arg = e) {
+		v = got = 0;
+		i = mach_vm_read_overwrite(task, a + base, 8, (uint64_t)&v, &got);
+		snprintf(t, sizeof(t), "mtldev: peek %llx: %d, %016llx", (unsigned long long)a, i, (unsigned long long)v);
+		sg_log(d, t);
+	}
+}
+
+/*
  * "wb": the scheduler dasd shares out the widgets' refresh budget in slots of 15 minutes, starting where it stopped last
  * time, and saves the new date only at the end. A date from a start with a wrong clock (1970) means two million slots,
  * with a query to coreduetd for every eighth: it never ends. A date before 2020 becomes now, and dasd starts anew.
  */
-extern const void *CFPreferencesCopyValue(const void *, const void *, const void *, const void *);
 extern const void *CFDateCreate(void *, double);
 extern double CFDateGetAbsoluteTime(const void *);
 extern unsigned long CFDateGetTypeID(void), CFGetTypeID(const void *);
@@ -2798,6 +2890,37 @@ main(int argc, char **argv)
 	if (gotext[0] == 'c' && gotext[1] == 't') {
 		(void)sg_open(&d);
 		ask_telephony(&d);
+		return 0;
+	}
+	if (strncmp(gotext, "gnss", 4) == 0) {
+		(void)sg_open(&d);
+		gnss_switch(&d, gotext[4]);
+		return 0;
+	}
+	if (strncmp(gotext, "peek ", 5) == 0) {
+		(void)sg_open(&d);
+		peek(&d, gotext + 5);
+		return 0;
+	}
+	if (strncmp(gotext, "mgt", 3) == 0) {           /* /private/var/sweet-mgt: MobileGestalt's 20 byte ids; which are this phone's */
+		static uint8_t ids[20 * 400];
+		(void)sg_open(&d);
+		int f = open("/private/var/sweet-mgt", 0);
+		long n = f < 0 ? 0 : read(f, ids, sizeof(ids));
+		void *mg = dlopen("/usr/lib/libMobileGestalt.dylib", 2);
+		int (*is)(const void *) = mg ? (int (*)(const void *))dlsym(mg, "MGIsDeviceOfType") : 0;
+		for (long i = 0; is && (i + 1) * 20 <= n; i++) {
+			uint32_t id[5];
+			for (int k = 0; k < 20; k++) {
+				((uint8_t *)id)[k] = ids[i * 20 + k];
+			}
+			if (is(id)) {
+				char l[60];
+				snprintf(l, sizeof(l), "mtldev: mgt: this phone is %d", (int)i);
+				sg_log(&d, l);
+			}
+		}
+		sg_log(&d, n > 0 && is ? "mtldev: mgt: done" : "mtldev: mgt: nothing to ask");
 		return 0;
 	}
 	if (strncmp(gotext, "sbx", 3) == 0) {

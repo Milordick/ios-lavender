@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Bluetooth in launchd's job cache (kernel 0363): bluetoothd talks to the kernel's socket, sweet-bluetool is com.apple.BlueTool.
+"""Bluetooth and GPS in launchd's job cache: bluetoothd talks to the kernel's socket (0363), sweet-bluetool is com.apple.BlueTool,
+sweet-gpsd is com.apple.gpsd.
 
-  add-bluetooth-job.py IN.plist OUT.plist [client]
+  add-radio-jobs.py IN.plist OUT.plist [client]
 
 client: also gives bluetoothd its service com.apple.bluetooth.xpc back (CoreBluetooth in apps; without a running bluetoothd the
 Share sheet hangs on it). The file keeps its size where it can (entry SweetPad): the kernel writes it in place.
@@ -20,6 +21,9 @@ t = job('com.apple.BlueTool')
 t.update(ProgramArguments=['/private/var/sweet-bluetool'], UserName='root',
          StandardOutPath='/private/var/sweet-bluetool.log', StandardErrorPath='/private/var/sweet-bluetool.log')
 t.pop('EnablePressuredExit', None)
+g = job('com.apple.gpsd')
+g.update(ProgramArguments=['/private/var/sweet-gpsd'], UserName='root', GroupName='wheel',
+         StandardOutPath='/private/var/sweet-gpsd.log', StandardErrorPath='/private/var/sweet-gpsd.log')
 size = os.path.getsize(src)
 p['SweetPad'] = ''
 n = len(plistlib.dumps(p, fmt=plistlib.FMT_BINARY))
