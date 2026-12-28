@@ -10,3 +10,6 @@ done
 # in locationd: the model that uses gpsd
 clang -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -Wall -Wextra -fuse-ld=lld -Wl,-adhoc_codesign -dynamiclib \
     -install_name /private/var/sweet-gpsmodel.dylib -o "$1/gpsmodel.dylib" "$D/gpsmodel.c" "$D/libICEClient.tbd" -lMobileGestalt
+# in SpringBoard: the flashlight button
+clang -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -Wall -Wextra -fuse-ld=lld -Wl,-adhoc_codesign -dynamiclib \
+    -install_name /private/var/sweet-flashlight.dylib -o "$1/flashlight.dylib" "$D/flashlight.c" -lobjc -framework CoreFoundation -framework IOKit

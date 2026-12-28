@@ -178,6 +178,9 @@ chip_start(void)
 	port = -1;
 	printf("start: %s\n", r == 0 ? "done" : "FAILED");
 	fflush(stdout);
+	if (r != 0) {
+		sleep(5);               /* bluetoothd asks again at once, for ever */
+	}
 	return r;
 }
 
@@ -229,6 +232,10 @@ main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "test") == 0) {
 		return chip_start() == 0 ? 0 : 1;
+	}
+	struct stat st;
+	if (fstat(STDOUT_FILENO, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 256 << 10) {
+		(void)ftruncate(STDOUT_FILENO, 0);      /* the log, which launchd only appends to */
 	}
 	dispatch_queue_t q = dispatch_queue_create("bluetool", NULL);
 	xpc_connection_t c = xpc_connection_create_mach_service("com.apple.BlueTool", q, XPC_CONNECTION_MACH_SERVICE_LISTENER);

@@ -30,7 +30,9 @@ This is a port of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) (Red
 | GPS | Works through the phone's modem, with directions in Maps. With Wi-Fi on, Apple's Wi-Fi location service can win with a wrong place |
 | Haptics | Untested: the vibration motor on the test phone is broken, so haptics cannot be checked on this unit for now |
 | Wi-Fi | WCN3990 driven from the kernel, set up from iOS's own Settings: networks are listed, WPA2 networks can be joined and are joined again after a restart; it uses the phone's own MAC address. Not yet: WPA3-only networks |
-| Not yet | Bluetooth (the chip starts, nothing more yet), camera, flashlight button, motion and light sensors, fingerprint reader |
+| Bluetooth | Partly: the switch and searching work; pairing and sound are not tried yet (newer than v0.1.0) |
+| Flashlight | The Control Center button works (newer than v0.1.0) |
+| Not yet | Camera, motion and light sensors, fingerprint reader |
 | Will not work | Siri's server side and the online content of Podcasts, Weather and Stocks: their servers want proof of a genuine Apple device, which this port does not fake |
 
 `NOTES.md` is the full engineering log: every boot, every patch, what was observed and what is still a guess.

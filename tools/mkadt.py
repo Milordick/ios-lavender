@@ -105,11 +105,12 @@ def baseband_node():
     return node('baseband', [
         ('AAPL,phandle', u32(0x49504101)),
         ('sweet-clients', cstr('CommCenter')),          # may open SweetBaseband (kernel 0341) besides root
-        ('sweet-inserted', cstr('CommCenter') + cstr('locationd') + cstr('backboardd')),      # get a variable from the kernel (0342): launchd drops DYLD_ ones
+        ('sweet-inserted', cstr('CommCenter') + cstr('locationd') + cstr('backboardd') + cstr('SpringBoard')),      # get a variable from the kernel (0342): launchd drops DYLD_ ones
         ('sweet-inserted-variable', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-SweetBaseband.dylib')),
         ('sweet-var-locationd', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-gpsmodel.dylib')),       # its own (0366)
         # the window server makes one picture of everything with the GPU: apps' own Metal layers (Maps) are not handed to the display alone
         ('sweet-var-backboardd', cstr('CA_DISABLE_DETACHED=1')),
+        ('sweet-var-SpringBoard', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-flashlight.dylib')),     # the flashlight button
     ])
 
 
@@ -131,6 +132,14 @@ def gpu_speed_node():
         ('core-mhz', u32(200, 600)),
         ('memory-khz', u32(1000000, 1804000)),
         ('mem-acc', u32(0x1fcf004, 0, 0)),
+    ])
+
+
+def torch_node():
+    """Kernel 0375: the flashlight's current at the lowest and the highest level (Android's own is 100 mA; iOS starts at a quarter)."""
+    return node('torch', [
+        ('AAPL,phandle', u32(0x544f5201)),
+        ('milliamps', u32(67, 200)),
     ])
 
 
@@ -404,7 +413,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), usb_start_node(), gpu_speed_node(), bluetooth_node()] if lavender else [] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), torch_node(), usb_start_node(), gpu_speed_node(), bluetooth_node()] if lavender else [] if qemu else [ufs]))
 
 
 if __name__ == '__main__':
