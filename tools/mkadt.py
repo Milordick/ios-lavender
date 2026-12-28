@@ -157,14 +157,16 @@ def usb_start_node():
         (LOW, gcc + r, 1 << 31) for r in (0xf008, 0xf00c, 0xf010, 0xf03c, 0x5018, 0x6a004)] + [
         (W, 0x1fcb24c, 1),                                              # TCSR: the PHY's 1.8 V clamp open
         (W, phy + 0xb4, 0x23), (US, 0, 10),                             # PHY off, its settings, on
-    ] + [(W, phy + r, v) for r, v in ((0x80, 0xf8), (0x84, 0x33), (0x88, 0x83), (0x8c, 0xc0), (0x08, 0x30), (0x0c, 0x79),
+    ] + [(W, phy + r, v) for r, v in ((0x80, 0xf8), (0x84, 0xa3), (0x88, 0x83), (0x8c, 0xc0), (0x08, 0x30), (0x0c, 0x79),
                                       (0x10, 0x21), (0x9c, 0x14), (0x1c, 0x9f), (0x18, 0))] + [
         (US, 0, 100), (W, phy + 0xb4, 0x22), (US, 0, 150), (C, phy + 0x04, 0x80), (US, 0, 200), (UP, phy + 0x38, 0x20),
         # no SuperSpeed PHY: its clock comes from the USB 2 side
         (S, dwc + 0xf8808, 0x100), (US, 0, 200), (S, dwc + 0xf8808, 0x9), (US, 0, 200), (C, dwc + 0xf8808, 0x100), (US, 0, 200),
         (S, dwc + 0xc110, 1 << 11), (S, dwc + 0xc2c0, 1 << 31), (S, dwc + 0xc200, 1 << 31), (US, 0, 20000),
         (C, dwc + 0xc2c0, 1 << 31), (C, dwc + 0xc200, 1 << 31), (US, 0, 20000), (C, dwc + 0xc110, 1 << 11), (US, 0, 1000),
-        (W, dwc + 0xc200, 0x2400), (W, dwc + 0xc110, 0x112000), (W, dwc + 0xc700, 0x4809b4),
+        (W, dwc + 0xc200, 0x2400), (S, dwc + 0xc2c0, 1 << 17),
+        (W, dwc + 0xc110, 0x112001),                                    # snps,disable-clk-gating; the SuperSpeed side asleep
+        (W, dwc + 0xc700, 0x4809b4),
     ] + [(W, dwc + 0xc300 + 4 * i, v) for i, v in enumerate((66, 66 << 16 | 388, 454 << 16 | 388, 842 << 16 | 388, 1230 << 16 | 388))]
     ldo = lambda kind, i, uv: (kind, i, 2, 0x6e657773, 1, 0x7675, uv)   # RPM: on, microvolts
     return node('usb-start', [

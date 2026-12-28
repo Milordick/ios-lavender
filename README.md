@@ -2,9 +2,13 @@
 
 **Apple's open-source XNU kernel and the iOS 16 userland on a Xiaomi Redmi Note 7 (`lavender`, Snapdragon 660).**
 
-This is a port of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) (Redmi Note 12 4G), itself a port of [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) (Redmi Note 10 Pro), to the Redmi Note 7. It boots Apple's XNU (`xnu-8796.141.3`) with the **unmodified iPhone X iOS 16.7 (20H392) userland** on top: launchd, the system daemons, backboardd and SpringBoard.
+This is a port of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) (Redmi Note 12 4G), itself a port of [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) (Redmi Note 10 Pro), to the Redmi Note 7. It boots Apple's XNU (`xnu-8796.141.3`) with the **unmodified iPhone X iOS 16.7.16 (20H392) userland** on top: launchd, the system daemons, backboardd and SpringBoard.
 
 > Experimental bring-up, not a usable phone OS. Many things are missing or stubbed, and Apple's security model is mostly switched off. **Android stays installed**: the internal eMMC is only read, the iOS root lives on a microSD card, and the kernel is started from RAM with `fastboot boot` (nothing is flashed). No Apple software is included in this repository; you need your own IPSW.
+
+## Release v0.1.0
+
+[`Releases/README.md`](Releases/README.md) says what works and what does not, how to make the iOS root file system on a microSD card, and how to start or flash the image and go back to Android. The images are on the [releases page](https://github.com/sanrobin/ios-lavender/releases): a normal one, and a debug one with start-up text, a log over USB and test commands.
 
 ## Status (December 2026)
 
@@ -19,16 +23,15 @@ This is a port of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) (Red
 | Battery | Real level, voltage, current, temperature and charging state from the PM660 fuel gauge. A computer's USB port gives 500 mA, and iOS can use more than that |
 | USB | Device mode with a CDC-NCM network function (works with Windows' built-in driver, Linux and macOS): ping, a live kernel log over UDP and remote reboot commands. On request it appears as an iPhone instead: a computer can pair with it and copy files (AFC); it cannot be activated, and backups fail so far |
 | Watchdog | A Silver core reboots the phone into recovery if the kernel panics or hangs |
-| GPU | Adreno 512 with our own kernel driver and Metal plug-in (`tools/ios/SweetMetal.m`); shaders are compiled on the phone with Mesa's ir3. Core Animation, Maps and web pages draw with it, and compiled compute kernels run. Not everything in Metal works: argument buffers, Metal Performance Shaders, some Core Image effects and multisampling are missing |
+| GPU | Adreno 512 with our own kernel driver and Metal plug-in (`tools/ios/SweetMetal.m`); shaders are compiled on the phone with Mesa's ir3. Core Animation, Maps (with routes) and web pages draw with it, and compiled compute kernels run. It runs at 600 MHz under load and 200 MHz when idle. Not everything in Metal works: argument buffers, Metal Performance Shaders, some Core Image effects and multisampling are missing |
 | Clock | Set at start from the PM660's battery-backed clock (boot-arg `rtcoff`) |
 | Audio | Speaker with volume keys and system sounds, the main microphone, and the earpiece, also while recording; iOS switches between speaker and earpiece itself (ADSP, MAX98937 amplifier, PM660L codec). Headphone jack: plugging in is noticed, music plays on both sides, and a headset's button and microphone work |
 | Cellular | The phone's own modem runs under iOS's CommCenter: SIM, signal bars, incoming and outgoing calls with sound, incoming texts and mobile data. Outgoing texts are held back unless a file on the card allows them (iOS may send paid activation texts by itself). Calls also go through headphones, with their microphone; the cable's button hangs up |
+| GPS | Works through the phone's modem, with directions in Maps. With Wi-Fi on, Apple's Wi-Fi location service can win with a wrong place |
 | Haptics | Untested: the vibration motor on the test phone is broken, so haptics cannot be checked on this unit for now |
 | Wi-Fi | WCN3990 driven from the kernel, set up from iOS's own Settings: networks are listed, WPA2 networks can be joined and are joined again after a restart; it uses the phone's own MAC address. Not yet: WPA3-only networks |
-| Not yet | Bluetooth, camera, flashlight button, motion and light sensors, fingerprint reader, GPS |
+| Not yet | Bluetooth (the chip starts, nothing more yet), camera, flashlight button, motion and light sensors, fingerprint reader |
 | Will not work | Siri's server side and the online content of Podcasts, Weather and Stocks: their servers want proof of a genuine Apple device, which this port does not fake |
-
-The newest kernel patches are on the `lavender-wifi` branch.
 
 `NOTES.md` is the full engineering log: every boot, every patch, what was observed and what is still a guess.
 
@@ -75,6 +78,7 @@ The boot arguments used for current test boots are recorded in `NOTES.md`. Usefu
 | `tools/` | Payload, device tree and root image builders; host tools for logs and commands |
 | `docs/lavender/` | Hardware map, backup and recovery notes for lavender |
 | `docs/topaz/` | The upstream ios-topaz README and recovery runbook |
+| `Releases/` | Release description, checksums and installation guide |
 | `NOTES.md` | Engineering log and current handoff |
 
 ## Credits
