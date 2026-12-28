@@ -1,0 +1,249 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -20,6 +20,8 @@
+ #include <kern/thread.h>
+ #include <kern/startup.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <arm/caches_internal.h>
+ #include <vm/pmap.h>
+@@ -1023,6 +1025,57 @@
+  */
+ static uint32_t gpu_mhz = 19;           /* 0306: to set again after a power cycle */
+ 
++/*
++ * 0373: the device tree's /gpu-speed: "core-mhz" and "memory-khz", each {idle, busy}, and "mem-acc", {register, value up to
++ * 370 MHz, value above}: the timing of the core's memories, which goes with the voltage (Android's gfx_mem_acc_corner).
++ * 400 and 600 MHz are GPLL0 / 1.5 and / 1; the voltage they want is below the level CX is kept at (TURBO).
++ */
++extern int lavender_rpm_req(const char *what, uint32_t type, uint32_t id, const uint32_t *kv, uint32_t nkv);
++static uint32_t speed_core[2], speed_mem[2], speed_acc[3];
++static volatile uint32_t *speed_acc_reg;
++static volatile uint64_t speed_used;            /* the last submission */
++static volatile int speed_high, speed_on;
++
++static void speed_start(void);
++
++static void
++speed_words(DTEntry e, const char *name, uint32_t *to, uint32_t n)
++{
++	void const *p = NULL;
++	unsigned int size = 0;
++	if (SecureDTGetProperty(e, name, &p, &size) == kSuccess && size == n * 4) {
++		memcpy(to, p, size);
++	}
++}
++
++static int
++speed_acc_set(uint32_t mhz)
++{
++	if (speed_acc_reg == NULL) {
++		return mhz > 370 ? -1 : 0;
++	}
++	*speed_acc_reg = speed_acc[mhz > 370 ? 2 : 1];
++	__asm__ volatile ("dsb sy" ::: "memory");
++	IODelay(5);
++	return 0;
++}
++
++static int
++speed_memory(uint32_t khz)
++{
++	const uint32_t kv[2] = { 0x007a484bu, khz };            /* "KHz"; "clk2" 0 is the memory's clock */
++	return lavender_rpm_req("memory clock", 0x326b6c63u, 0, kv, 1);
++}
++
++static void
++speed_use(void)
++{
++	speed_used = mach_absolute_time();
++	if (speed_on && !speed_high) {
++		thread_wakeup((event_t)&speed_used);
++	}
++}
++
+ static void
+ gpu_clock(uint32_t mhz, char *out, size_t n)
+ {
+@@ -1033,10 +1086,16 @@
+ 		cfg = (5u << 8) | (2 * 3 - 1);
+ 	} else if (mhz == 300) {
+ 		cfg = (5u << 8) | (2 * 2 - 1);
++	} else if ((mhz == 400 || mhz == 600) && speed_acc_reg != NULL) {
++		cfg = (5u << 8) | (mhz == 400 ? 2 : 1);
+ 	} else {
+-		snprintf(out, n, "clock: 19, 200 or 300");
+-		return;
+-	}
++		snprintf(out, n, "clock: 19, 200, 300, with /gpu-speed also 400, 600");
++		return;
++	}
++	if (mhz > 370) {
++		(void)speed_acc_set(mhz);
++	}
++	uint32_t before = gpu_mhz;
+ 	gpu_mhz = mhz;
+ 	wr(gcc, 0x5200c, rd(gcc, 0x5200c) | (1u << 4));        /* gcc_gpu_gpll0_clk */
+ 	IODelay(10);
+@@ -1045,6 +1104,9 @@
+ 	int i;
+ 	for (i = 0; i < 500 && (rd(gpucc, GPUCC_GFX3D_CMD) & RCG_UPDATE); i++) {
+ 		IODelay(10);
++	}
++	if (mhz <= 370 && before > 370 && i < 500) {
++		(void)speed_acc_set(mhz);
+ 	}
+ 	snprintf(out, n, "clock %u MHz: rcg cmd 0x%08x cfg 0x%08x%s, gcc 0x5200c 0x%08x, gfx3d cbcr 0x%08x",
+ 	    mhz, rd(gpucc, GPUCC_GFX3D_CMD), rd(gpucc, GPUCC_GFX3D_CMD + 4), i == 500 ? " (UPDATE STUCK)" : "",
+@@ -1742,6 +1804,7 @@
+ int
+ sweet_gpu_submit(const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence)
+ {
++	speed_use();
+ 	lck_mtx_lock(&sweet_gpu_mtx);
+ 	int e = submit_locked(ib, dwords, n, fence);
+ 	lck_mtx_unlock(&sweet_gpu_mtx);
+@@ -2118,6 +2181,7 @@
+ 	if (n == 0) {
+ 		return EINVAL;
+ 	}
++	speed_use();
+ 	lck_mtx_lock(&sweet_gpu_mtx);
+ 	int e = submit_as_locked(as, ib, dwords, n, fence);
+ 	lck_mtx_unlock(&sweet_gpu_mtx);
+@@ -2464,6 +2528,7 @@
+ 		gpu_clock((uint32_t)mhz, out, sizeof(out));
+ 		lck_mtx_unlock(&sweet_gpu_mtx);
+ 		printf("SWEET GPU: auto %s\n", out);
++		speed_start();
+ 		int fb = 0;
+ 		PE_parse_boot_argn("sweetgpufb", &fb, sizeof(fb));
+ 		gpu_present_on = fb != 0;
+@@ -2904,6 +2969,64 @@
+ }
+ 
+ /*
++ * 0373: fast while there is work, slow half a second after the last of it: the memory first on the way up, last on the way down.
++ */
++static void
++speed_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	char t[200];
++	for (;;) {
++		uint64_t idle;
++		absolutetime_to_nanoseconds(mach_absolute_time() - speed_used, &idle);
++		int want = speed_on && !gpu_hung && speed_used != 0 && idle < 500 * NSEC_PER_MSEC;
++		if (want != speed_high) {
++			if (want && speed_mem[1]) {
++				(void)speed_memory(speed_mem[1]);
++			}
++			lck_mtx_lock(&sweet_gpu_mtx);
++			if (!gpu_off && speed_core[want]) {
++				gpu_clock(speed_core[want], t, sizeof(t));
++			}
++			speed_high = want;
++			lck_mtx_unlock(&sweet_gpu_mtx);
++			if (!want && speed_mem[0]) {
++				(void)speed_memory(speed_mem[0]);
++			}
++		}
++		assert_wait_timeout((event_t)&speed_used, THREAD_UNINT, speed_high ? 200 : 1000, NSEC_PER_MSEC);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++static void
++speed_start(void)
++{
++	DTEntry e = NULL;
++	thread_t th;
++	int off = 0;
++	if (SecureDTLookupEntry(NULL, "/gpu-speed", &e) != kSuccess) {
++		return;
++	}
++	speed_words(e, "core-mhz", speed_core, 2);
++	speed_words(e, "memory-khz", speed_mem, 2);
++	speed_words(e, "mem-acc", speed_acc, 3);
++	if (speed_acc[0] != 0) {
++		vm_offset_t m = ml_io_map(speed_acc[0] & ~0xfffu, 0x1000);
++		if (m != 0) {
++			speed_acc_reg = (volatile uint32_t *)(m + (speed_acc[0] & 0xffcu));
++			printf("SWEET GPU: speed: memory timing register is %08x\n", *speed_acc_reg);
++		}
++	}
++	(void)PE_parse_boot_argn("sweetgpugov", &off, sizeof(off));
++	speed_on = off != 2;
++	printf("SWEET GPU: speed: core %u/%u MHz, memory %u/%u kHz, %s\n", speed_core[0], speed_core[1], speed_mem[0], speed_mem[1],
++	    speed_on ? "by itself" : "by hand");
++	if (kernel_thread_start(speed_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
++/*
+  * 0306: the 3D core off and on, as Linux's a5xx_pm_suspend and the start in
+  * sweet_gpu_thread(): memory port halted, clocks off, outputs clamped, power
+  * domain collapsed; then the start's order. The SMMU and its bank 0 are in
+@@ -2912,7 +3035,7 @@
+ static int
+ gpu_power_cycle(void)
+ {
+-	char t[160];
++	char t[200];
+ 	int i;
+ 	gw(0x3080, 0xf);                        /* VBIF_XIN_HALT_CTRL0 */
+ 	for (i = 0; i < 1000 && (gr(0x3081) & 0xf) != 0xf; i++) {
+@@ -3355,6 +3478,16 @@
+ 			mhz = mhz * 10 + (uint32_t)(*q - '0');
+ 		}
+ 		gpu_clock(mhz, out, n);
++	} else if (strncmp(c, "gpu speed ", 10) == 0) {          /* 0373: 1 by itself, 0 by hand */
++		speed_on = c[10] == '1';
++		snprintf(out, n, "speed: %s, now %u MHz, memory timing %08x", speed_on ? "by itself" : "by hand", gpu_mhz,
++		    speed_acc_reg ? *speed_acc_reg : 0);
++	} else if (strncmp(c, "gpu bus ", 8) == 0) {             /* 0373: the memory's clock in kHz */
++		uint32_t khz = 0;
++		for (const char *q = c + 8; *q >= '0' && *q <= '9'; q++) {
++			khz = khz * 10 + (uint32_t)(*q - '0');
++		}
++		snprintf(out, n, "bus %u kHz: %d", khz, khz >= 100000 && khz <= 1804800 ? speed_memory(khz) : -2);
+ 	} else if (strcmp(c, "gpu bench") == 0 && g.started) {
+ 		gpu_bench(out, n);
+ 	} else if (strcmp(c, "gpu ib") == 0 && g.started) {       /* 0274 */
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -211,6 +211,8 @@
+ 	return n / 4;
+ }
+ 
++static bool usb_cold_slow;
++
+ static bool
+ usb_steps(const char *what, const uint32_t *s, uint32_t n)
+ {
+@@ -236,6 +238,11 @@
+ 			pages[k].va = m;
+ 		}
+ 		volatile uint32_t *r = (volatile uint32_t *)(pages[k].va + (pa & 0xffcu));
++		if (usb_cold_slow) {                    /* 0373: the test: the line is on the card before the step is taken */
++			printf("SWEET USB: step %u: %u %08x %08x\n", i / 3, op, pa, v);
++			assert_wait_timeout((event_t)&usb_cold_slow, THREAD_UNINT, 300, NSEC_PER_MSEC);
++			thread_block(THREAD_CONTINUE_NULL);
++		}
+ 		if (op == 1) {
+ 			*r = v;
+ 		} else if (op == 2) {
+@@ -260,7 +267,8 @@
+ static void
+ usb_cold_thread(void *arg, wait_result_t wr __unused)
+ {
+-	assert_wait_timeout((event_t)usb_cold_thread, THREAD_UNINT, 1500, NSEC_PER_MSEC);       /* the modem's driver opens the link to the RPM */
++	usb_cold_slow = arg != NULL;
++	assert_wait_timeout((event_t)usb_cold_thread, THREAD_UNINT, usb_cold_slow ? 40000 : 1500, NSEC_PER_MSEC);       /* the modem's driver opens the link to the RPM */
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 	if (arg != NULL && !usb_steps("switched off for a test", usb_off, usb_off_n)) {
+ 		return;
