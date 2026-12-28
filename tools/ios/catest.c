@@ -470,18 +470,21 @@ disk_speed(struct sg_device *d)
 void
 app_open(struct sg_device *d, const char *name)
 {
-	char b[80], t[200];
-	int n = 0;
+	char b[160], t[260];
+	int n = 0, url = 0;
 	while (*name == ' ') {
 		name++;
 	}
-	for (; name[n] > ' ' && n < 79; n++) {
+	for (; name[n] > ' ' && n < 159; n++) {
+		url |= name[n] == ':';                  /* "maps://?saddr=A&daddr=B": a URL, not an app's name */
 		b[n] = name[n];
 	}
 	b[n] = 0;
 	dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", 2);
 	id s = M(id, const char *)(objc_getClass("NSString"), S("stringWithUTF8String:"), b);
-	int ok = M(signed char, id)(M(id)(objc_getClass("LSApplicationWorkspace"), S("defaultWorkspace")), S("openApplicationWithBundleID:"), s);
+	id ws = M(id)(objc_getClass("LSApplicationWorkspace"), S("defaultWorkspace"));
+	int ok = url ? M(signed char, id, id)(ws, S("openSensitiveURL:withOptions:"), M(id, id)(objc_getClass("NSURL"), S("URLWithString:"), s), (id)0) :
+	    M(signed char, id)(ws, S("openApplicationWithBundleID:"), s);
 	snprintf(t, sizeof(t), "app: %s: %s", b, ok ? "opened" : "NOT opened");
 	sg_log(d, t);
 }
