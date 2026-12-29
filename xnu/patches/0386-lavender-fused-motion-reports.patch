@@ -1,0 +1,177 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0386: fused motion reports as input services
+
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -561,7 +561,8 @@
+  * 0379: and page 0x20, 138: which way up the device is, as a whole number of CoreMotion's (1 portrait ... 6 face down). On this
+  * model CoreMotion takes that from a sensor and does not work it out from the accelerometer.
+  */
+-#define SWEET_SENSORS 8
++#define SWEET_SENSORS 16
++#define SWEET_REPORT 128                                /* bytes of a whole report at most */
+ class SweetHIDSensor : public IOHIDEventService {
+ 	OSDeclareDefaultStructors(SweetHIDSensor);
+ public:
+@@ -570,12 +571,15 @@
+ 	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+ 	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching, IOOptionBits options) APPLE_KEXT_OVERRIDE;
+ 	void values(const int32_t *v);
++	void report(const void *d, UInt32 n);
++	void send(IOHIDEvent *e);
++	UInt32 fPage;                                   /* 0386: 0: one of the usages below, else a page of whole reports */
+ 	UInt32 fUsage;
+ 	UInt32 fInterval;                               /* us, as iOS wants it; 0: nobody does */
+ protected:
+-	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return fUsage == kHIDUsage_Snsr_Orientation_DeviceOrientation ? kHIDPage_Sensor : 0xff00; }
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return fPage ? fPage : fUsage == kHIDUsage_Snsr_Orientation_DeviceOrientation ? kHIDPage_Sensor : 0xff00; }
+ 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return fUsage; }
+-	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 0x100 + fUsage; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return (fPage ? 0x200 : 0x100) + fUsage; }
+ 	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 0; }
+ private:
+ 	IOLock *fLock;
+@@ -593,7 +597,7 @@
+ 	if (!fLock || !IOHIDEventService::start(provider)) {
+ 		return false;
+ 	}
+-	if (fUsage == 8) {
++	if (fPage == 0 && fUsage == 8) {
+ 		setProperty("Placement", 1, 32);        /* at the top of the front: backboardd takes no other, and stumbles over it */
+ 	}
+ 	registerService();
+@@ -616,7 +620,7 @@
+ {
+ 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+ 	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject(kIOHIDReportIntervalKey)) : NULL;
+-	if (fUsage == 8) {
++	if (fPage == 0 && fUsage == 8) {
+ 		/*
+ 		 * 0384: backboardd turns proximity detection on (in a call) with "DetectionMode", 0 is off. The program that feeds
+ 		 * us sees it as an interval; only changes are events.
+@@ -639,7 +643,7 @@
+ 	} else if (n) {
+ 		fInterval = n->unsigned32BitValue();
+ 		setProperty(kIOHIDReportIntervalKey, fInterval, 32);
+-		sweet_qrtr_interval(fUsage, fInterval);
++		sweet_qrtr_interval(fPage << 16 | fUsage, fInterval);
+ 	}
+ 	return IOHIDEventService::setProperties(properties);
+ }
+@@ -661,7 +665,7 @@
+ SweetHIDSensor::values(const int32_t *v)
+ {
+ 	uint64_t now = mach_absolute_time();
+-	IOHIDEvent *e = NULL, *old;
++	IOHIDEvent *e = NULL;
+ 	switch (fUsage) {
+ 	case 3:
+ 		e = IOHIDEvent::accelerometerEvent(now, v[0], v[1], v[2]);
+@@ -695,9 +699,28 @@
+ 		}
+ 		break;
+ 	}
+-	if (!e) {
+-		return;
+-	}
++	if (e) {
++		send(e);
++	}
++}
++
++/*
++ * 0386: what Apple's motion coprocessor works out from several sensors (page 0xff0c: attitude, compass) comes as whole reports in
++ * vendor defined events. Here a program makes them; the kernel only hands them on.
++ */
++void
++SweetHIDSensor::report(const void *d, UInt32 n)
++{
++	IOHIDEvent *e = IOHIDEvent::vendorDefinedEvent(mach_absolute_time(), fPage, fUsage, 0, (UInt8 *)d, n);
++	if (e) {
++		send(e);
++	}
++}
++
++void
++SweetHIDSensor::send(IOHIDEvent *e)
++{
++	IOHIDEvent *old;
+ 	dispatchEvent(e);
+ 	IOLockLock(fLock);
+ 	old = fLast;
+@@ -711,9 +734,11 @@
+ sweet_hid_sensor(uint32_t usage, const char *name, uint32_t *us)
+ {
+ 	int i;
+-	for (i = 0; i < SWEET_SENSORS && gSweetSensors[i] && gSweetSensors[i]->fUsage != usage; i++) {
+-	}
+-	if (i == SWEET_SENSORS || (usage != 3 && usage != 4 && usage != 8 && usage != 9 && usage != 10 &&
++	UInt32 page = usage >> 16;                      /* 0386: 0xff0c, or 0 for the usages of their own */
++	usage &= 0xffff;
++	for (i = 0; i < SWEET_SENSORS && gSweetSensors[i] && (gSweetSensors[i]->fUsage != usage || gSweetSensors[i]->fPage != page); i++) {
++	}
++	if (i == SWEET_SENSORS || (page != 0 && page != 0xff0c) || (page == 0 && usage != 3 && usage != 4 && usage != 8 && usage != 9 && usage != 10 &&
+ 	    usage != kHIDUsage_Snsr_Orientation_DeviceOrientation) || !gSweetTouch) {
+ 		return ENXIO;
+ 	}
+@@ -724,6 +749,7 @@
+ 			OSSafeReleaseNULL(s);
+ 			return ENOMEM;
+ 		}
++		s->fPage = page;
+ 		s->fUsage = usage;
+ 		s->setName(name);
+ 		if (!s->attach(provider)) {
+@@ -743,11 +769,19 @@
+ }
+ 
+ extern "C" int
+-sweet_hid_sensor_values(uint32_t usage, const int32_t *v)
++sweet_hid_sensor_values(uint32_t usage, const void *v, uint32_t n)
+ {
+ 	for (int i = 0; i < SWEET_SENSORS && gSweetSensors[i]; i++) {
+-		if (gSweetSensors[i]->fUsage == usage) {
+-			gSweetSensors[i]->values(v);
++		SweetHIDSensor *s = gSweetSensors[i];
++		if (s->fUsage == (usage & 0xffff) && s->fPage == usage >> 16) {
++			if (n == 0 || n > SWEET_REPORT || (s->fPage == 0 && n != 3 * sizeof(int32_t))) {
++				return EMSGSIZE;
++			}
++			if (s->fPage != 0) {
++				s->report(v, n);
++			} else {
++				s->values((const int32_t *)v);
++			}
+ 			return 0;
+ 		}
+ 	}
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -7168,20 +7168,20 @@
+ qu_sensor(mbuf_t m, size_t len)
+ {
+ 	extern int sweet_hid_sensor(uint32_t usage, const char *name, uint32_t *us);
+-	extern int sweet_hid_sensor_values(uint32_t usage, const int32_t *v);
++	extern int sweet_hid_sensor_values(uint32_t usage, const void *v, uint32_t n);
+ 	uint32_t h[4], us = 0;
+-	int32_t v[3];
++	int32_t v[32];                                  /* 0386: three numbers or a whole report */
+ 	char name[32];
+ 	errno_t e = mbuf_copydata(m, 0, sizeof(h), h);
+ 	if (e != 0) {
+ 		return e;
+ 	}
+ 	if (h[0] == 17) {
+-		if (len != 16 + sizeof(v)) {
++		if (len <= 16 || len > 16 + sizeof(v)) {
+ 			return EMSGSIZE;
+ 		}
+-		e = mbuf_copydata(m, 16, sizeof(v), v);
+-		return e != 0 ? e : sweet_hid_sensor_values(h[1], v);
++		e = mbuf_copydata(m, 16, len - 16, v);
++		return e != 0 ? e : sweet_hid_sensor_values(h[1], v, (uint32_t)(len - 16));
+ 	}
+ 	bzero(name, sizeof(name));
+ 	e = mbuf_copydata(m, 16, MIN(len - 16, sizeof(name) - 1), name);
