@@ -176,6 +176,15 @@ def camera_node():
     ])
 
 
+def isp_node():
+    """The camera processor's place in an iPhone's tree. iOS (MobileGestalt still-camera) shows the Camera app only with it."""
+    return node('isp', [
+        ('AAPL,phandle', u32(0x49535000)),
+        ('device_type', cstr('isp')), ('compatible', cstr('sweet,isp')),
+        ('camera-front', u32(1)), ('camera-rear', u32(1)),
+    ])
+
+
 def usb_start_node():
     """USB without fastboot (kernel 0372): what the driver's cold start does, in triples {what, physical address, value}: 1 write,
     2 set bits, 3 clear bits, 4 wait for set, 5 wait for clear, 6 microseconds. The values are what fastboot leaves (boot498)."""
@@ -385,6 +394,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         for c in arm_io.children:
             if c.props[0][2] == cstr('disp0'):
                 c.props.append(('no-mdp', 0, u32(1)))
+        arm_io.children.append(isp_node())
 
     fbcon = node('sweet-fbcon', [
         ph(),
