@@ -60,7 +60,7 @@ diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_cam.c
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,415 @@
 +/*
 + * lavender (Redmi Note 7): the camera hardware, first step (0387).
 + *
@@ -88,6 +88,7 @@ new file mode 100644
 +#include <vm/vm_kern.h>
 +
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void IODelay(unsigned int microseconds);
 +extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 +extern int lavender_rpm_req(const char *what, uint32_t type, uint32_t id, const uint32_t *kv, uint32_t nkv);
 +extern void sweet_pmic_lock(void);
@@ -190,7 +191,7 @@ new file mode 100644
 +		*(volatile uint32_t *)(ch + 0x00) = (write ? 0 : 1u << 27) | ((reg & 0xff) << 4);
 +		__asm__ volatile ("dsb osh" ::: "memory");
 +		for (uint32_t t = 0; t < 1000 && ((st = *(volatile uint32_t *)(ch + 0x08)) & 1) == 0; t++) {
-+			delay(1);
++			IODelay(1);
 +		}
 +		if (!write) {
 +			*v = (uint8_t)*(volatile uint32_t *)(ch + 0x18);
@@ -234,7 +235,7 @@ new file mode 100644
 +		if (st & want) {
 +			return 0;
 +		}
-+		delay(10);
++		IODelay(10);
 +	}
 +	return ~0u;
 +}
