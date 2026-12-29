@@ -1,0 +1,32 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0383: all of the device tree's backlight values to CoreBrightness
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -389,14 +389,17 @@
+ 			put(c[i][1]);
+ 		}
+ 	}
+-	static const char *const k[] = { "aab-constraint-emax", "aab-constraint-lmax", "aab-constraint-e2", "aab-constraint-l2",
+-		"aab-constraint-l0b", "aab-cap-e", "aab-cap-l", "default-curve-version" };
+-	for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+-		OSObject *o = e->getProperty(k[i]);
+-		if (o != NULL) {
+-			setProperty(k[i], o);
+-		}
+-	}
++	/* 0383: the rest as it is: CoreBrightness looks for it by name on this service (backlight-marketing-table: nits per slider step) */
++	OSDictionary *all = e->dictionaryWithProperties();
++	OSCollectionIterator *it = all != NULL ? OSCollectionIterator::withCollection(all) : NULL;
++	OSSymbol *k;
++	while (it != NULL && (k = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL) {
++		if (!k->isEqualTo("name") && !k->isEqualTo("AAPL,phandle") && getProperty(k) == NULL) {
++			setProperty(k, all->getObject(k));
++		}
++	}
++	OSSafeReleaseNULL(it);
++	OSSafeReleaseNULL(all);
+ 	if (found == 7) {
+ 		setProperty("backlight-calibration-parameters", d);
+ 		setProperty("new-backlight-architecture", kOSBooleanTrue);
