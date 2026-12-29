@@ -66,8 +66,9 @@ extern int strncmp(const char *, const char *, size_t);
 extern size_t strlen(const char *);
 extern uint32_t IOSurfaceGetID(void *);
 extern uint32_t IOSurfaceGetSeed(void *);       /* counts the times it was written */
-extern void *IOSurfaceGetBaseAddress(void *);
+extern void *IOSurfaceGetBaseAddress(void *), *IOSurfaceGetBaseAddressOfPlane(void *, uint64_t);
 extern uint64_t IOSurfaceGetWidth(void *), IOSurfaceGetHeight(void *), IOSurfaceGetBytesPerRow(void *), IOSurfaceGetPlaneCount(void *);
+extern uint64_t IOSurfaceGetWidthOfPlane(void *, uint64_t), IOSurfaceGetHeightOfPlane(void *, uint64_t), IOSurfaceGetBytesPerRowOfPlane(void *, uint64_t);
 extern int IOSurfaceLock(void *, uint32_t, uint32_t *);         /* option 1: to read only */
 extern int IOSurfaceUnlock(void *, uint32_t, uint32_t *);
 extern void *malloc(size_t);
@@ -3091,10 +3092,54 @@ stencil_face(id s, uint32_t *mask)
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)surface plane:(uint64_t)plane
 {
 	SweetMetalTexture *x = (SweetMetalTexture *)[self flatTextureWithDescriptor:d iosurface:surface plane:plane];
-	return x && d && surface && !plane ? [self turned:x descriptor:d] : (id)x;
+	return x && d && surface && IOSurfaceGetPlaneCount(surface) < 2 ? [self turned:x descriptor:d] : (id)x;
+}
+/*
+ * One plane of a surface with several: the camera's and films' pictures, brightness (R8Unorm) and colours (RG8Unorm) apart.
+ * The kernel's answer has the whole surface; where the planes are IOSurface knows. Read in place, so only rows that fit the GPU.
+ */
+- (id)planeTextureWithDescriptor:(id)d iosurface:(void *)surface plane:(uint64_t)plane
+{
+	char m[160];
+	const uint32_t f = (uint32_t)MSG(uint64_t)(d, sel_registerName("pixelFormat")), cpp = swc_texture_format(f);
+	const uint64_t w = IOSurfaceGetWidthOfPlane(surface, plane), h = IOSurfaceGetHeightOfPlane(surface, plane);
+	const uint64_t row = IOSurfaceGetBytesPerRowOfPlane(surface, plane);
+	const uint64_t at = (uint64_t)((char *)IOSurfaceGetBaseAddressOfPlane(surface, plane) - (char *)IOSurfaceGetBaseAddress(surface));
+	struct sg_surface info = { 0 };
+	int r = -1;
+	SweetMetalTexture *x = make([SweetMetalTexture class]);
+	if (plane < IOSurfaceGetPlaneCount(surface) && cpp && w && h && w <= 16384 && h <= 16384 && w * cpp <= row && !(row & 63) && !(at & 63)) {
+		os_unfair_lock_lock(&surf_lock);
+		r = sg_surface_gpu(&dev, IOSurfaceGetID(surface), &x->b, &info);
+		if (r == 0) {
+			surf_ref(x->b.handle);
+			x->shared = 1;
+		}
+		os_unfair_lock_unlock(&surf_lock);
+	}
+	if (r || at + row * h > info.size) {
+		snprintf(m, sizeof(m), "SweetMetal: plane %llu of IOSurface %u: %llux%llu, format %u, rows %llu at %#llx of %#llx: refused (%#x)",
+		    (unsigned long long)plane, IOSurfaceGetID(surface), (unsigned long long)w, (unsigned long long)h, f, (unsigned long long)row,
+		    (unsigned long long)at, (unsigned long long)info.size, r);
+		say(m);
+		[x release];
+		return (id)0;
+	}
+	x->width = (uint32_t)w;
+	x->height = (uint32_t)h;
+	x->pitch = (uint32_t)row;
+	x->format = f;
+	x->base = (uint32_t)at;
+	x->type = 2;
+	x->cpp = cpp;
+	x->surface = [(id)surface retain];
+	return x;
 }
 - (id)flatTextureWithDescriptor:(id)d iosurface:(void *)surface plane:(uint64_t)plane
 {
+	if (surface && IOSurfaceGetPlaneCount(surface) > 1) {
+		return [self planeTextureWithDescriptor:d iosurface:surface plane:plane];
+	}
 	SweetMetalTexture *x = [self sweetTextureWithDescriptor:d surfaceID:surface ? IOSurfaceGetID(surface) : 0 plane:plane];
 	int far = 0;
 	if (!x) {

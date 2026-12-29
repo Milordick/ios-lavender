@@ -1,0 +1,52 @@
+--- a/src/compiler/air/air_to_nir.c
++++ b/src/compiler/air/air_to_nir.c
+@@ -6923,6 +6923,18 @@
+    return k == AIR_CONST_UNDEF || k == AIR_CONST_POISON;
+ }
+ 
++/* An operand of a phi, NULL if it is not translated yet. A constant never comes over a loop edge: one that
++ * is an expression over a global (the `constexpr sampler` that MetalFilter's colorCubeFragment2D chooses) is
++ * built when it is first asked for. */
++static struct air_val *
++phi_operand(struct air_ctx *c, const struct air_value *o)
++{
++   if (air_value_as_constant(o))
++      return air_get(c, o);
++   struct hash_entry *e = _mesa_hash_table_search(c->values, o);
++   return e ? e->data : NULL;
++}
++
+ /* A phi between pointers to DIFFERENT resources (TexCube_FaceColor: one of six
+  * constant buffers by the cube face a switch picked): which of them, and at
+  * what offset, are two registers each edge stores, and the phi is the choice
+@@ -6959,11 +6971,10 @@
+          continue;
+       if (undef_operand(in->operands[k]))
+          continue;
+-      struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+-      if (!e)
++      const struct air_val *v = phi_operand(c, in->operands[k]);
++      if (!v)
+          return air_error(c, "instruction: a phi between pointers that name different "
+                              "places, one of them over a loop edge");
+-      const struct air_val *v = e->data;
+       if (!v || v->kind != AIR_VAL_PTR)
+          return air_error(c, "instruction: a phi between places one of which is not a pointer");
+       const enum air_ptr_class cl = v->ptr.class;
+@@ -7057,12 +7068,13 @@
+          nullable = true;
+          continue;
+       }
+-      struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+-      if (!e) {
++      struct air_val *v = phi_operand(c, in->operands[k]);
++      if (!v && air_value_as_constant(in->operands[k]))
++         return false;     /* air_get has said why */
++      if (!v) {
+          carried = true;   /* over a loop edge: stored, and checked, when the edge is */
+          continue;
+       }
+-      struct air_val *v = e->data;
+       if (!v || v->kind != AIR_VAL_PTR)
+          return air_error(c, "instruction: a phi of pointers one of whose operands is "
+                              "%s", v && v->kind == AIR_VAL_PTR_SELECT

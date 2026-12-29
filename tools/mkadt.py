@@ -105,13 +105,14 @@ def baseband_node():
     return node('baseband', [
         ('AAPL,phandle', u32(0x49504101)),
         ('sweet-clients', cstr('CommCenter')),          # may open SweetBaseband (kernel 0341) besides root
-        ('sweet-inserted', cstr('CommCenter') + cstr('locationd') + cstr('backboardd') + cstr('SpringBoard') + cstr('bluetoothd')),      # get a variable from the kernel (0342): launchd drops DYLD_ ones
+        ('sweet-inserted', cstr('CommCenter') + cstr('locationd') + cstr('backboardd') + cstr('SpringBoard') + cstr('bluetoothd') + cstr('mediaserverd')),      # get a variable from the kernel (0342): launchd drops DYLD_ ones
         ('sweet-inserted-variable', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-SweetBaseband.dylib')),
         ('sweet-var-locationd', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-gpsmodel.dylib')),       # its own (0366)
         # the window server makes one picture of everything with the GPU: apps' own Metal layers (Maps) are not handed to the display alone
         ('sweet-var-backboardd', cstr('CA_DISABLE_DETACHED=1')),
         ('sweet-var-SpringBoard', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-flashlight.dylib')),     # the flashlight button
         ('sweet-var-bluetoothd', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-bluefix.dylib')),        # else it crashes when turned off
+        ('sweet-var-mediaserverd', cstr('DYLD_INSERT_LIBRARIES=/private/var/sweet-camfix.dylib')),       # the camera's pictures: no scaler chip
     ])
 
 

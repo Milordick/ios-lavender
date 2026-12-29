@@ -894,7 +894,8 @@ swc_shader_new(const void *lib, size_t size, const char *entry, const struct swc
 		/* AIR's address modes in Metal's API numbers: zero, edge, repeat, mirrored repeat, border */
 		static const uint8_t mode[8] = { 4, 0, 2, 3, 5, 0xff, 0xff, 0xff };
 		const struct swc_sampler_desc sd = {
-			.min_filter = r->sampler.min_filter, .mag_filter = r->sampler.mag_filter, .mip_filter = r->sampler.mip_filter,
+			.min_filter = MIN2(r->sampler.min_filter, 1), .mag_filter = MIN2(r->sampler.mag_filter, 1),    /* 2, bicubic: linear here */
+			.mip_filter = r->sampler.mip_filter,
 			.address = { mode[r->sampler.address[0] & 7], mode[r->sampler.address[1] & 7], mode[r->sampler.address[2] & 7] },
 			.anisotropy = r->sampler.max_anisotropy, .pixel_coord = r->sampler.pixel_coord, .border = r->sampler.border_color,
 			.lod_min = _mesa_half_to_float(r->sampler.lod_min), .lod_max = _mesa_half_to_float(r->sampler.lod_max),
@@ -1102,6 +1103,30 @@ static const struct texfmt { uint8_t mtl, tfmt, swiz[4], cpp, srgb; } texfmts[] 
 	{ 20, TFMT5_16_UNORM, SW(X, ZERO, ZERO, ONE), 2, 0 },           /* R16Unorm */
 	{ 60, TFMT5_16_16_UNORM, SW(X, Y, ZERO, ONE), 4, 0 },           /* RG16Unorm */
 	{ 92, TFMT5_11_11_10_FLOAT, SW(X, Y, Z, ONE), 4, 0 },           /* RG11B10Float */
+	{ 12, TFMT5_8_SNORM, SW(X, ZERO, ZERO, ONE), 1, 0 },		/* R8Snorm */
+	{ 13, TFMT5_8_UINT, SW(X, ZERO, ZERO, ONE), 1, 0 },		/* R8Uint */
+	{ 14, TFMT5_8_SINT, SW(X, ZERO, ZERO, ONE), 1, 0 },		/* R8Sint */
+	{ 22, TFMT5_16_SNORM, SW(X, ZERO, ZERO, ONE), 2, 0 },		/* R16Snorm */
+	{ 24, TFMT5_16_SINT, SW(X, ZERO, ZERO, ONE), 2, 0 },		/* R16Sint: CMCapture */
+	{ 32, TFMT5_8_8_SNORM, SW(X, Y, ZERO, ONE), 2, 0 },		/* RG8Snorm */
+	{ 33, TFMT5_8_8_UINT, SW(X, Y, ZERO, ONE), 2, 0 },		/* RG8Uint */
+	{ 34, TFMT5_8_8_SINT, SW(X, Y, ZERO, ONE), 2, 0 },		/* RG8Sint */
+	{ 53, TFMT5_32_UINT, SW(X, ZERO, ZERO, ONE), 4, 0 },		/* R32Uint */
+	{ 54, TFMT5_32_SINT, SW(X, ZERO, ZERO, ONE), 4, 0 },		/* R32Sint */
+	{ 62, TFMT5_16_16_SNORM, SW(X, Y, ZERO, ONE), 4, 0 },		/* RG16Snorm */
+	{ 63, TFMT5_16_16_UINT, SW(X, Y, ZERO, ONE), 4, 0 },		/* RG16Uint */
+	{ 64, TFMT5_16_16_SINT, SW(X, Y, ZERO, ONE), 4, 0 },		/* RG16Sint */
+	{ 72, TFMT5_8_8_8_8_SNORM, SW(X, Y, Z, W), 4, 0 },		/* RGBA8Snorm */
+	{ 73, TFMT5_8_8_8_8_UINT, SW(X, Y, Z, W), 4, 0 },		/* RGBA8Uint */
+	{ 74, TFMT5_8_8_8_8_SINT, SW(X, Y, Z, W), 4, 0 },		/* RGBA8Sint */
+	{ 103, TFMT5_32_32_UINT, SW(X, Y, ZERO, ONE), 8, 0 },		/* RG32Uint */
+	{ 104, TFMT5_32_32_SINT, SW(X, Y, ZERO, ONE), 8, 0 },		/* RG32Sint */
+	{ 110, TFMT5_16_16_16_16_UNORM, SW(X, Y, Z, W), 8, 0 },		/* RGBA16Unorm */
+	{ 112, TFMT5_16_16_16_16_SNORM, SW(X, Y, Z, W), 8, 0 },		/* RGBA16Snorm */
+	{ 113, TFMT5_16_16_16_16_UINT, SW(X, Y, Z, W), 8, 0 },		/* RGBA16Uint */
+	{ 114, TFMT5_16_16_16_16_SINT, SW(X, Y, Z, W), 8, 0 },		/* RGBA16Sint */
+	{ 123, TFMT5_32_32_32_32_UINT, SW(X, Y, Z, W), 16, 0 },		/* RGBA32Uint */
+	{ 124, TFMT5_32_32_32_32_SINT, SW(X, Y, Z, W), 16, 0 },		/* RGBA32Sint */
 	{ 250, TFMT5_16_UNORM, SW(X, ZERO, ZERO, ONE), 2, 0 },          /* Depth16Unorm */
 	{ 252, TFMT5_32_FLOAT, SW(X, ZERO, ZERO, ONE), 4, 0 },          /* Depth32Float */
 	{ 4, TFMT5_32_FLOAT, SW(X, ZERO, ZERO, ONE), 4, 0 },            /* 260 & 255, Depth32Float_Stencil8: the depth plane (texfmt_of) */
