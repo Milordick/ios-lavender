@@ -172,6 +172,11 @@ def camera_node():
         ('supplies', u32(ldoa, 11, uv, 1950000, ldoa, 11, swen, 1, clk, 0, khz, 500000)),      # sensor I/O voltage; multimedia bus clock
         ('pmic', u32(0x800f000, 0x800a000, 0x8400000, 0x9400000)),
         ('pmic-write', u32(0x2c2, 0x2c3)),                              # PM660L pins 3 and 4: switches of the sensors' core supplies
+        # kernel 0388: what iOS's camera plug-in asks for by number, {sensor width, height, binned, frames per second}: the numbers of its
+        # preset table for the back camera of this model, the sizes of CMCapture's D22/AVCaptureSession.plist
+        ('configs', u32(4032, 3024, 0, 30, 4032, 3024, 0, 60, 4224, 2376, 0, 60, 2112, 1188, 1, 240, 4224, 2376, 0, 120,
+                        2112, 2376, 0, 120, 4224, 3024, 0, 30, 4224, 3024, 0, 30, 2112, 1512, 1, 60)),
+        ('exposure', u32(333333, 13, 25, 96)),                          # longest, shortest time (us), base ISO, most gain
         ('cci', u32(0xca0c000, 0x0f73f3f7)), ('cci-timing', u32(*fast, *fast)),
     ])
 
