@@ -1,0 +1,207 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index dbf6553..af33611 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1772,6 +1772,7 @@ sweet_gpu_fence_last(void)
+ static int
+ submit_locked(const uint64_t *ib, const uint32_t *dwords, uint32_t n, uint32_t *fence)
+ {
++	printf("SWEET GPU: tr submit_locked enter n %u\n", n);
+ 	if (!g.started || gpu_hung) {
+ 		return EIO;
+ 	}
+@@ -1949,6 +1950,7 @@ as_set(struct sweet_gpu_as *as, uint64_t pa, uint64_t len, uint64_t attr)
+ int
+ sweet_gpu_as_map(struct sweet_gpu_as *as, uint64_t pa, uint64_t len)
+ {
++	printf("SWEET GPU: tr as_map %p pa %llx len %llu\n", as, (unsigned long long)pa, (unsigned long long)len);
+ 	return as_set(as, pa, len, AS_RW);
+ }
+ 
+@@ -1956,12 +1958,14 @@ sweet_gpu_as_map(struct sweet_gpu_as *as, uint64_t pa, uint64_t len)
+ void
+ sweet_gpu_as_unmap(struct sweet_gpu_as *as, uint64_t pa, uint64_t len)
+ {
++	printf("SWEET GPU: tr as_unmap %p pa %llx len %llu\n", as, (unsigned long long)pa, (unsigned long long)len);
+ 	(void)as_set(as, pa, len, 0);
+ }
+ 
+ void
+ sweet_gpu_as_free(struct sweet_gpu_as *as)
+ {
++	printf("SWEET GPU: tr as_free %p\n", as);
+ 	for (uint32_t i = 0; i < as->npages; i++) {
+ 		kmem_free(kernel_map, as->page[i], PAGE_SIZE);
+ 	}
+@@ -1975,6 +1979,7 @@ struct sweet_gpu_as *
+ sweet_gpu_as_new(void)
+ {
+ 	vm_offset_t va = 0;
++	printf("SWEET GPU: tr as_new enter\n");
+ 	uint32_t root;
+ 	if (!g.started || kmem_alloc(kernel_map, &va, round_page(sizeof(struct sweet_gpu_as)),
+ 	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+@@ -1992,6 +1997,7 @@ sweet_gpu_as_new(void)
+ 		sweet_gpu_as_free(as);
+ 		return NULL;
+ 	}
++	printf("SWEET GPU: tr as_new ok %p\n", as);
+ 	return as;
+ }
+ 
+@@ -2108,8 +2114,10 @@ submit_as_locked(struct sweet_gpu_as *as, const uint64_t *ib, const uint32_t *dw
+ 		e = as_prepare(3);
+ 	}
+ 	if (e) {
++		printf("SWEET GPU: tr sub_as prepare failed %d\n", e);
+ 		return e;
+ 	}
++	printf("SWEET GPU: tr sub_as begin\n");
+ 	as_report();
+ 	uint32_t mark = 0xa5000000u | (++as->seq & 0xffffffu);
+ 
+@@ -2131,12 +2139,14 @@ submit_as_locked(struct sweet_gpu_as *as, const uint64_t *ib, const uint32_t *dw
+ 	ev(31, 0, 0);                           /* CACHE_INVALIDATE */
+ 	as_mode(1);
+ 	as_barrier();
++	printf("SWEET GPU: tr sub_as table set\n");
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		pkt7(0x3f, 3);                  /* CP_INDIRECT_BUFFER_PFE */
+ 		ring_put((uint32_t)ib[i]); ring_put((uint32_t)(ib[i] >> 32)); ring_put(dwords[i]);
+ 	}
+ 	as_barrier();
+ 	as_mode(0);
++	printf("SWEET GPU: tr sub_as ib queued\n");
+ 	ev(29, as->mark_pa, 1);                 /* PC_CCU_FLUSH_COLOR_TS */
+ 	pkt7(0x46, 4);                          /* CACHE_FLUSH_TS, through the program's table */
+ 	ring_put(4);
+@@ -2170,6 +2180,7 @@ submit_as_locked(struct sweet_gpu_as *as, const uint64_t *ib, const uint32_t *dw
+ 	ring_put(4);
+ 	ring_put((uint32_t)(g.res_pa + SUB_FENCE_OFF)); ring_put((uint32_t)((g.res_pa + SUB_FENCE_OFF) >> 32)); ring_put(f);
+ 	flush_dcache64((addr64_t)g.ring_pa, (unsigned)PAGE_SIZE, TRUE);
++	printf("SWEET GPU: tr sub_as kick fence %u\n", f);
+ 	gw(0x807, g.wptr & 1023);
+ 	*fence = f;
+ 	return 0;
+@@ -2181,10 +2192,12 @@ sweet_gpu_submit_as(struct sweet_gpu_as *as, const uint64_t *ib, const uint32_t
+ 	if (n == 0) {
+ 		return EINVAL;
+ 	}
++	printf("SWEET GPU: tr submit_as enter as %p n %u\n", as, n);
+ 	speed_use();
+ 	lck_mtx_lock(&sweet_gpu_mtx);
+ 	int e = submit_as_locked(as, ib, dwords, n, fence);
+ 	lck_mtx_unlock(&sweet_gpu_mtx);
++	printf("SWEET GPU: tr submit_as ret %d fence %u\n", e, e ? 0 : *fence);
+ 	return e;
+ }
+ 
+@@ -2203,6 +2216,7 @@ sweet_gpu_wait(uint32_t f, uint64_t timeout_us)
+ 		}
+ 		uint64_t us = us_since(t0);
+ 		if (us >= timeout_us) {
++			printf("SWEET GPU: tr wait %u timeout after %llu ms (rptr %u wptr %u)\n", f, us / 1000, gr(0x806), g.wptr & 1023);
+ 			if (us >= 2000000 && gr(0x806) == rp0) {
+ 				printf("SWEET GPU: fence %u not done after %llu ms, rptr stuck at %u (status %08x)\n",
+ 				    f, us / 1000, rp0, gr(0x4f5));
+@@ -3186,6 +3200,7 @@ static int
+ rescue_locked(void)
+ {
+ 	char t[240];
++	printf("SWEET GPU: tr rescue_locked enter\n");
+ 	uint32_t rp = gr(0x806), done = sweet_gpu_fence_done();
+ 	if (gpu_hung || gpu_off || !gpu_users_ok) {
+ 		return EIO;
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+index f63003e..9fabaf6 100644
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -225,6 +225,7 @@ HakiosGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 ty
+ 		return false;
+ 	}
+ 	bzero(fBos, sizeof(Bo) * HG_MAX_BOS);
++	IOLog("SWEET HGPU: tr open %s window %d root %d confine %d fSpace %d\n", fName, window, root, confine, fSpace != NULL);
+ 	IOLog("SWEET HGPU: %s opens the GPU%s\n", fName, fSpace ? ", confined to its own memory" : "");
+ 	return true;
+ }
+@@ -259,6 +260,7 @@ IOReturn
+ HakiosGPUUserClient::gemNew(MsmGemNew *a)
+ {
+ 	uint64_t size = (a->size + PAGE_MASK) & ~(uint64_t)PAGE_MASK;
++	IOLog("SWEET HGPU: tr %s gemNew enter size %llu\n", fName, size);
+ 	if (size == 0 || size > HG_MAX_BO_SIZE) {
+ 		return kIOReturnBadArgument;
+ 	}
+@@ -270,6 +272,7 @@ HakiosGPUUserClient::gemNew(MsmGemNew *a)
+ 		IOLockUnlock(fLock);
+ 		return kIOReturnNoResources;
+ 	}
++	IOLog("SWEET HGPU: tr %s gemNew pool alloc\n", fName);
+ 	IOMemoryDescriptor *md = sweet_pool_alloc(size, NULL);  /* 0289: zeroed */
+ 	if (md == NULL) {
+ 		IOBufferMemoryDescriptor *own = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+@@ -282,6 +285,7 @@ HakiosGPUUserClient::gemNew(MsmGemNew *a)
+ 		md = own;
+ 	}
+ 	uint64_t pa = md->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++	IOLog("SWEET HGPU: tr %s gemNew got md pa %llx size %llu\n", fName, pa, size);
+ 	flush_dcache64((addr64_t)pa, (unsigned)size, TRUE);
+ 	if (fSpace != NULL && sweet_gpu_as_map(fSpace, pa, size) != 0) {
+ 		sweet_gpu_as_unmap(fSpace, pa, size);
+@@ -296,12 +300,14 @@ HakiosGPUUserClient::gemNew(MsmGemNew *a)
+ 	fBos[i].surface = 0;
+ 	IOLockUnlock(fLock);
+ 	a->handle = i + 1;
++	IOLog("SWEET HGPU: tr %s gemNew ok handle %u\n", fName, i + 1);
+ 	return kIOReturnSuccess;
+ }
+ 
+ IOReturn
+ HakiosGPUUserClient::gemClose(uint32_t handle)
+ {
++	IOLog("SWEET HGPU: tr %s gemClose handle %u\n", fName, handle);
+ 	IOLockLock(fLock);
+ 	Bo *b = bo(handle);
+ 	if (b == NULL) {
+@@ -402,6 +408,7 @@ HakiosGPUUserClient::surfaceBuffer(HakiosSurface *a)
+ IOReturn
+ HakiosGPUUserClient::submit(MsmGemSubmit *a)
+ {
++	IOLog("SWEET HGPU: tr %s submit enter cmds %u bos %u fSpace %d\n", fName, a->nr_cmds, a->nr_bos, fSpace != NULL);
+ 	if (a->nr_cmds == 0 || a->nr_cmds > HG_SUBMIT_CMDS || a->nr_bos > HG_SUBMIT_BOS) {
+ 		return kIOReturnBadArgument;
+ 	}
+@@ -490,6 +497,7 @@ HakiosGPUUserClient::submit(MsmGemSubmit *a)
+ 	}
+ 	IOLockUnlock(fLock);
+ 	IODelete(bos, MsmSubmitBo, HG_SUBMIT_BOS);
++	IOLog("SWEET HGPU: tr %s submit ret %#x\n", fName, ret);
+ 	return ret;
+ }
+ 
+@@ -509,6 +517,9 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		return kIOReturnBadArgument;
+ 	}
+ 	bcopy(args->structureInput, &u, size);
++	if (selector != kGetParam && selector != kSweetLog) {
++		IOLog("SWEET HGPU: tr %s ext sel %#x size %u\n", fName, selector, size);
++	}
+ #define NEED(t) do { if (size != sizeof(t)) return kIOReturnBadArgument; } while (0)
+ 	IOReturn ret = kIOReturnSuccess;
+ 	if (!sweet_gpu_usable() && selector != kGetParam && selector != kGemClose && selector != kSweetLog) {
+@@ -633,6 +644,7 @@ IOReturn
+ HakiosGPUUserClient::clientClose(void)
+ {
+ 	uint32_t n = 0;
++	IOLog("SWEET HGPU: tr %s clientClose\n", fName);
+ 	for (uint32_t h = 1; fBos != NULL && h <= HG_MAX_BOS; h++) {
+ 		if (fBos[h - 1].md != NULL) {
+ 			(void)gemClose(h);
+@@ -647,6 +659,7 @@ HakiosGPUUserClient::clientClose(void)
+ void
+ HakiosGPUUserClient::free(void)
+ {
++	IOLog("SWEET HGPU: tr %s free fSpace %d fLast %u\n", fName, fSpace != NULL, fLast);
+ 	if (fBos != NULL) {
+ 		IODelete(fBos, Bo, HG_MAX_BOS);
+ 		fBos = NULL;
