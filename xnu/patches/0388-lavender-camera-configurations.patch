@@ -1,0 +1,94 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0388: camera configurations from the device tree
+
+diff --git a/iokit/Kernel/arm/SweetCamIn.cpp b/iokit/Kernel/arm/SweetCamIn.cpp
+--- a/iokit/Kernel/arm/SweetCamIn.cpp
++++ b/iokit/Kernel/arm/SweetCamIn.cpp
+@@ -69,6 +69,60 @@
+ static uint32_t camin_sensor = 0x149;
+ static uint32_t camin_setfile = 1;
+ 
++/*
++ * 0388: the camera configurations. The plugin has a table of presets for each
++ * sensor ID; each preset names a configuration by number, and iOS keeps a
++ * format only if sensor size, binning and frame rate are what its property
++ * lists say. They come from the device tree, /camera: "configs", four numbers
++ * each {sensor width, sensor height, binned, most frames per second}, and
++ * "exposure" {longest, shortest time in microseconds, base ISO, most gain}.
++ * Answer to op 0x106 {channel @8, number @0xc}, from +0x10: u16 width @4,
++ * height @6, binning @8 and @0xa, most and least rate @0xc and @0xe (8.8),
++ * u32 bits per pixel @0x44 (1: 10), times @0x60 and @0x64, base ISO @0x68,
++ * u16 gain @0x6c, u32 sensor width @0x84, height @0x88.
++ */
++#define CAMIN_MAX_CONFIGS 16
++static uint32_t camin_config[CAMIN_MAX_CONFIGS][4];
++static uint32_t camin_configs;
++static uint32_t camin_exposure[4];
++
++static void
++camin_read_configs(void)
++{
++	IORegistryEntry *e = IORegistryEntry::fromPath("IODeviceTree:/camera");
++	if (e == NULL) {
++		return;
++	}
++	OSData *d = OSDynamicCast(OSData, e->getProperty("configs"));
++	if (d != NULL && d->getLength() <= sizeof(camin_config) && d->getLength() % sizeof(camin_config[0]) == 0) {
++		memcpy(camin_config, d->getBytesNoCopy(), d->getLength());
++		camin_configs = d->getLength() / sizeof(camin_config[0]);
++	}
++	e->release();
++	(void)sweet_dt_words("IODeviceTree:/camera", "exposure", camin_exposure, 4);
++}
++
++static void
++camin_answer_config(uint8_t *buf, uint32_t i)
++{
++	const uint32_t *c = camin_config[i];
++	uint8_t *p = buf + 0x10;
++	bzero(p, 0xa0);
++	*(uint16_t *)(p + 0x04) = (uint16_t)c[0];
++	*(uint16_t *)(p + 0x06) = (uint16_t)c[1];
++	*(uint16_t *)(p + 0x08) = c[2] ? 1 : 0;
++	*(uint16_t *)(p + 0x0a) = c[2] ? 1 : 0;
++	*(uint16_t *)(p + 0x0c) = (uint16_t)(c[3] << 8);
++	*(uint16_t *)(p + 0x0e) = 1 << 8;
++	*(uint32_t *)(p + 0x44) = 1;
++	*(uint32_t *)(p + 0x60) = camin_exposure[0];
++	*(uint32_t *)(p + 0x64) = camin_exposure[1];
++	*(uint32_t *)(p + 0x68) = camin_exposure[2];
++	*(uint16_t *)(p + 0x6c) = (uint16_t)camin_exposure[3];
++	*(uint32_t *)(p + 0x84) = c[0];
++	*(uint32_t *)(p + 0x88) = c[1];
++}
++
+ class AppleH10CamIn : public IOService {
+ 	OSDeclareDefaultStructors(AppleH10CamIn);
+ };
+@@ -146,9 +200,15 @@
+ 	case 0x10d:             /* channel info: sensor ID, number of configs */
+ 		if (len >= 0x64) {
+ 			*(uint32_t *)(buf + 0x20) = camin_sensor;
+-			*(uint32_t *)(buf + 0x60) = 1;
+-		}
+-		IOLog("SWEET CAM: ISP op 0x10d channel %u -> sensor %#x, 1 config\n", a0, camin_sensor);
++			*(uint32_t *)(buf + 0x60) = camin_configs ? camin_configs : 1;
++		}
++		IOLog("SWEET CAM: ISP op 0x10d channel %u -> sensor %#x, %u configs\n", a0, camin_sensor, camin_configs);
++		break;
++	case 0x106:             /* camera configuration (channel, number) */
++		if (len >= 0xb0 && a1 < camin_configs) {
++			camin_answer_config(buf, a1);
++		}
++		IOLog("SWEET CAM: ISP op 0x106 channel %u config %u of %u\n", a0, a1, camin_configs);
+ 		break;
+ 	default:
+ 		if (camin_logs++ < CAMIN_MAX_LOGS) {
+@@ -230,6 +290,7 @@
+ 		return;
+ 	}
+ 	(void)sweet_dt_words("IODeviceTree:/torch", "milliamps", camin_ma, 2);
++	camin_read_configs();
+ 	(void)PE_parse_boot_argn("sweetcamch", &camin_channels, sizeof(camin_channels));
+ 	(void)PE_parse_boot_argn("sweetcamsensor", &camin_sensor, sizeof(camin_sensor));
+ 	(void)PE_parse_boot_argn("sweetcamsf", &camin_setfile, sizeof(camin_setfile));
