@@ -1,0 +1,504 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0387: power off and restart; camera bring-up commands
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -199,6 +199,7 @@
+ bsd/net/if_utun.c			optional networking
+ bsd/dev/sweet_pdp.c			optional networking
+ bsd/dev/sweet_bt.c			optional networking
++bsd/dev/sweet_cam.c			optional networking
+ bsd/net/if_ipsec.c			optional ipsec
+ bsd/net/necp.c				optional necp
+ bsd/net/necp_client.c		optional necp
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -2259,6 +2259,32 @@
+ 	__asm__ volatile ("dsb sy; sev" ::: "memory");
+ }
+ 
++/*
++ * 0387: iOS's own Shut Down and Restart end in PEHaltRestart(), which had no
++ * driver here: the phone stayed on with a dark screen. The file systems are
++ * unmounted by then; Silver 0 does the rest (3 restart, 4 power off). After a
++ * panic nothing changes: the watchdog restarts into recovery.
++ */
++extern int (*PE_halt_restart)(unsigned int type);       /* iokit/Kernel/IOPlatformExpert.cpp */
++
++static int
++sweet_halt_restart(unsigned int type)
++{
++	if (type > 1 || !sbox_ok()) {           /* kPEHaltCPU 0, kPERestartCPU 1 */
++		return -1;
++	}
++	printf("SWEET WDT: %s\n", type ? "restart" : "power off");
++	for (unsigned i = 0; i < 1000; i++) {   /* the card finishes what it was given */
++		delay(1000);
++	}
++	*(volatile uint32_t *)(sbox + 0xf4) = type ? 3 : 4;
++	__asm__ volatile ("dsb sy; sev" ::: "memory");
++	for (unsigned i = 0; i < 10000; i++) {
++		delay(1000);
++	}
++	return -1;
++}
++
+ static int wdt_chan;
+ 
+ static void
+@@ -2284,6 +2310,7 @@
+ 		printf("SWEET WDT: loader has no watchdog\n");
+ 		return;
+ 	}
++	PE_halt_restart = sweet_halt_restart;
+ 	if (kernel_thread_start(wdt_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_cam.c
+@@ -0,0 +1,414 @@
++/*
++ * lavender (Redmi Note 7): the camera hardware, first step (0387).
++ *
++ * Commands from the PC over the USB link (tools/sweet-cam.py), to find out how
++ * the sensors, the camera's I2C controller (CCI) and the capture blocks have to
++ * be set up before that becomes a driver. Nothing is touched at boot. Which
++ * registers, power supplies and PMIC blocks may be touched at all is read from
++ * the device tree node /camera:
++ *   windows    {physical address, size} ...
++ *   supplies   {RPM resource type, id, key, largest value} ...
++ *   pmic       the arbiter's {core, configuration, write channels, read channels}
++ *   pmic-write {bus address << 8 | peripheral} ... that may be written
++ *   cci        physical address of the I2C controller, its reset mask
++ *   cci-timing the 10 timing values for bus 0, then for bus 1
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/locks.h>
++#include <libkern/libkern.h>
++#include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern int lavender_rpm_req(const char *what, uint32_t type, uint32_t id, const uint32_t *kv, uint32_t nkv);
++extern void sweet_pmic_lock(void);
++extern void sweet_pmic_unlock(void);
++void sweet_cam_cmd(const char *c, char *out, size_t n);
++
++#define CAM_WINDOWS     24
++static uint32_t win[2 * CAM_WINDOWS], sup[4 * 12], pmic[4], pmicw[8], cci_dt[2], timing[20];
++static uint32_t nwin, nsup, npmicw;
++static vm_offset_t win_va[CAM_WINDOWS], pmic_va[2];
++static bool have_pmic, have_cci;
++static int cam_state;                           /* 0 not read yet, 1 usable, -1 no node */
++static vm_offset_t cbuf;                        /* the memory for pictures and tables */
++static uint32_t cbuf_pa, cbuf_size;
++
++static uint32_t
++cam_words(DTEntry e, const char *name, uint32_t *to, uint32_t max)
++{
++	void const *p = NULL;
++	unsigned int n = 0;
++	if (SecureDTGetProperty(e, name, &p, &n) != kSuccess || n > max * 4) {
++		return 0;
++	}
++	memcpy(to, p, n & ~3u);
++	return n / 4;
++}
++
++static bool
++cam_ready(void)
++{
++	DTEntry e = NULL;
++	if (cam_state == 0) {
++		cam_state = -1;
++		if (SecureDTLookupEntry(NULL, "/camera", &e) == kSuccess) {
++			nwin = cam_words(e, "windows", win, 2 * CAM_WINDOWS) / 2;
++			nsup = cam_words(e, "supplies", sup, sizeof(sup) / 4) / 4;
++			npmicw = cam_words(e, "pmic-write", pmicw, sizeof(pmicw) / 4);
++			have_pmic = cam_words(e, "pmic", pmic, 4) == 4;
++			have_cci = cam_words(e, "cci", cci_dt, 2) == 2 && cam_words(e, "cci-timing", timing, 20) == 20;
++			cam_state = nwin ? 1 : -1;
++		}
++	}
++	return cam_state == 1;
++}
++
++static volatile uint32_t *
++cam_reg(uint32_t pa)
++{
++	for (uint32_t i = 0; i < nwin; i++) {
++		uint32_t base = win[2 * i], size = win[2 * i + 1];
++		if (pa >= base && pa - base < size && !(pa & 3)) {
++			if (win_va[i] == 0) {
++				win_va[i] = ml_io_map(base, size);
++			}
++			return win_va[i] ? (volatile uint32_t *)(win_va[i] + (pa - base)) : NULL;
++		}
++	}
++	return NULL;
++}
++
++/* one byte of a PMIC register, through the arbiter's channel for that peripheral */
++static int
++cam_pmic(uint32_t ppid, uint32_t reg, uint8_t *v, bool write)
++{
++	if (!have_pmic) {
++		return ENXIO;
++	}
++	if (pmic_va[0] == 0) {
++		pmic_va[0] = ml_io_map(pmic[0], 0x1000);
++		if (pmic_va[0] == 0) {
++			return ENOMEM;
++		}
++	}
++	for (uint32_t i = 0; i < 512; i++) {
++		uint32_t m = *(volatile uint32_t *)(pmic_va[0] + 0x800 + 4 * i), st = 0;
++		if (m == 0 || ((m >> 8) & 0xfff) != ppid) {
++			continue;
++		}
++		static struct { uint32_t pa; vm_offset_t va; } seen[16];
++		uint32_t pa = pmic[write ? 2 : 3] + 0x8000 * i, k;
++		for (k = 0; k < 16 && seen[k].va != 0 && seen[k].pa != pa; k++) {
++		}
++		if (k == 16) {
++			return ENOSPC;
++		}
++		if (seen[k].va == 0) {
++			vm_offset_t m1 = ml_io_map(pa, 0x1000);
++			if (m1 == 0) {
++				return ENOMEM;
++			}
++			seen[k].pa = pa;
++			seen[k].va = m1;
++		}
++		vm_offset_t ch = seen[k].va;
++		sweet_pmic_lock();
++		if (write) {
++			*(volatile uint32_t *)(ch + 0x10) = *v;
++		}
++		__asm__ volatile ("dmb oshst" ::: "memory");
++		*(volatile uint32_t *)(ch + 0x00) = (write ? 0 : 1u << 27) | ((reg & 0xff) << 4);
++		__asm__ volatile ("dsb osh" ::: "memory");
++		for (uint32_t t = 0; t < 1000 && ((st = *(volatile uint32_t *)(ch + 0x08)) & 1) == 0; t++) {
++			delay(1);
++		}
++		if (!write) {
++			*v = (uint8_t)*(volatile uint32_t *)(ch + 0x18);
++		}
++		sweet_pmic_unlock();
++		return st == 1 ? 0 : EIO;
++	}
++	return ENOENT;
++}
++
++/*
++ * The camera's I2C controller: two buses with two queues each; a queue takes
++ * commands (parameters, write, read, report) and is started. Layout and order
++ * as in Linux's i2c-qcom-cci (facts only); finished and failed transfers are
++ * seen by polling the interrupt status, no interrupt is used.
++ */
++#define CCI(o)          (*cam_reg(cci_dt[0] + (o)))
++#define CCI_QUEUE(b, q, o) CCI(0x300 + 0x200 * (b) + 0x100 * (q) + (o))
++#define CCI_ALL         0x7fffffffu
++
++static void
++cci_ack(uint32_t st)
++{
++	CCI(0xc08) = st;
++	CCI(0xc00) = 1;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/* 0: one of the wanted bits came; else the error bits, or ~0 when nothing came in 100 ms */
++static uint32_t
++cci_wait(uint32_t want, uint32_t bad)
++{
++	for (uint32_t t = 0; t < 10000; t++) {
++		uint32_t st = CCI(0xc0c);
++		if (st) {
++			cci_ack(st);
++		}
++		if (st & bad) {
++			return st & bad;
++		}
++		if (st & want) {
++			return 0;
++		}
++		delay(10);
++	}
++	return ~0u;
++}
++
++static uint32_t
++cci_start(void)
++{
++	cci_ack(CCI(0xc0c));
++	CCI(0xc04) = CCI_ALL;
++	CCI(0x004) = cci_dt[1];
++	uint32_t e = cci_wait(1u << 24, 0);
++	CCI(0xc04) = CCI_ALL;
++	for (uint32_t b = 0; b < 2; b++) {
++		const uint32_t *t = &timing[10 * b];
++		CCI(0x100 + 0x100 * b) = t[0] << 16 | t[1];
++		CCI(0x104 + 0x100 * b) = t[2] << 16 | t[3];
++		CCI(0x108 + 0x100 * b) = t[4] << 16 | t[5];
++		CCI(0x10c + 0x100 * b) = t[6];
++		CCI(0x110 + 0x100 * b) = t[7] << 8 | t[8] << 4 | t[9];
++	}
++	return e;
++}
++
++static uint32_t
++cci_run(uint32_t b, uint32_t q)
++{
++	CCI_QUEUE(b, q, 0x00) = CCI_QUEUE(b, q, 0x04);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	CCI(0x008) = 1u << (b * 2 + q);
++	uint32_t done = q == 1 ? 1u << (12 * b) : 1u << (4 + 12 * b);
++	uint32_t e = cci_wait(done, b ? 0x60ee6000u : 0x18000ee6u);
++	if (e != 0) {                   /* what is left in the queues goes */
++		CCI(0x034) = 1u << b;
++		(void)cci_wait(1u << (25 + b), 0);
++		(void)cci_start();
++	}
++	return e;
++}
++
++static uint32_t
++cci_write(uint32_t b, uint32_t addr, const uint8_t *d, uint32_t n)
++{
++	uint8_t w[12] = { 0 };
++	if (n == 0 || n > 11) {
++		return ~1u;
++	}
++	w[0] = (uint8_t)(9 | n << 4);
++	memcpy(w + 1, d, n);
++	CCI_QUEUE(b, 0, 0x10) = 1 | (addr & 0x7f) << 4;
++	for (uint32_t i = 0; i < n + 1; i += 4) {
++		CCI_QUEUE(b, 0, 0x10) = (uint32_t)w[i] | (uint32_t)w[i + 1] << 8 | (uint32_t)w[i + 2] << 16 | (uint32_t)w[i + 3] << 24;
++	}
++	CCI_QUEUE(b, 0, 0x10) = 8 | 1u << 8;
++	return cci_run(b, 0);
++}
++
++static uint32_t
++cci_read(uint32_t b, uint32_t addr, uint8_t *d, uint32_t n)
++{
++	if (n == 0 || n > 12) {
++		return ~1u;
++	}
++	CCI_QUEUE(b, 1, 0x10) = 1 | (addr & 0x7f) << 4;
++	CCI_QUEUE(b, 1, 0x10) = 10 | n << 4;
++	uint32_t e = cci_run(b, 1), words = 0;
++	if (e == 0) {
++		words = CCI(0x11c + 0x100 * b);
++		if (words != n / 4 + 1) {
++			return 0xe0000000u | (words & 0xffff);
++		}
++		for (uint32_t i = 0, k = 0; i < words; i++) {   /* the first byte is the address */
++			uint32_t v = CCI(0x118 + 0x100 * b);
++			for (uint32_t j = i == 0; j < 4 && k < n; j++) {
++				d[k++] = (uint8_t)(v >> (8 * j));
++			}
++		}
++	}
++	return e;
++}
++
++/* the next number (hexadecimal) of the command */
++static bool
++cam_arg(const char **c, uint32_t *v)
++{
++	const char *p = *c;
++	uint32_t n = 0;
++	*v = 0;
++	while (*p == ' ') {
++		p++;
++	}
++	for (;; p++, n++) {
++		uint32_t d = *p >= '0' && *p <= '9' ? (uint32_t)(*p - '0') : *p >= 'a' && *p <= 'f' ? (uint32_t)(*p - 'a' + 10) : 16;
++		if (d == 16) {
++			break;
++		}
++		*v = *v << 4 | d;
++	}
++	*c = p;
++	return n > 0 && n <= 8;
++}
++
++static uint32_t
++cam_store(uint8_t *to, uint32_t v, uint32_t bytes)
++{
++	for (uint32_t i = 0; i < bytes; i++) {
++		to[i] = (uint8_t)(v >> (8 * (bytes - 1 - i)));
++	}
++	return bytes;
++}
++
++/*
++ * r PA [N]             N registers            w|s|c PA V [PA V ...]  write, set bits, clear bits
++ * p PPID REG [V]       a PMIC register        v TYPE ID KEY V        a vote to the power controller
++ * i                    I2C controller reset and set up
++ * ir BUS ADDR RL REG N                        read N bytes at a register whose number has RL bytes
++ * iw BUS ADDR RL DL REG V [REG V ...]         write DL bytes to each register
++ * m SIZE               the memory             mr OFF N  mw OFF V [V ...]  words of it
++ */
++void
++sweet_cam_cmd(const char *c, char *out, size_t n)
++{
++	uint32_t a[6] = { 0 }, na = 0, len = 0;
++	const char *p = c;
++	char op[3] = { 0 };
++	for (uint32_t i = 0; i < 2 && *p > ' '; i++) {
++		op[i] = *p++;
++	}
++	const char *args = p;
++	while (na < 6 && cam_arg(&p, &a[na])) {
++		na++;
++	}
++	if (!cam_ready()) {
++		snprintf(out, n, "no camera in the device tree");
++	} else if (strcmp(op, "r") == 0 && na >= 1) {
++		uint32_t cnt = na > 1 ? a[1] : 1;
++		out[0] = 0;
++		for (uint32_t i = 0; i < cnt && len + 12 < n; i++) {
++			volatile uint32_t *r = cam_reg(a[0] + 4 * i);
++			if (r == NULL) {
++				snprintf(out + len, n - len, " outside");
++				break;
++			}
++			len += (uint32_t)snprintf(out + len, n - len, "%s%08x", i ? " " : "", *r);
++		}
++	} else if (op[1] == 0 && (op[0] == 'w' || op[0] == 's' || op[0] == 'c')) {
++		uint32_t pa, v, done = 0;
++		while (cam_arg(&args, &pa) && cam_arg(&args, &v)) {
++			volatile uint32_t *r = cam_reg(pa);
++			if (r == NULL) {
++				snprintf(out, n, "%08x is outside; %u done", pa, done);
++				return;
++			}
++			*r = op[0] == 'w' ? v : op[0] == 's' ? *r | v : *r & ~v;
++			__asm__ volatile ("dsb sy" ::: "memory");
++			done++;
++		}
++		snprintf(out, n, "ok %u", done);
++	} else if (strcmp(op, "p") == 0 && na >= 2) {
++		uint8_t v = (uint8_t)a[2];
++		bool ok = na == 2;
++		for (uint32_t i = 0; i < npmicw; i++) {
++			ok = ok || pmicw[i] == a[0];
++		}
++		int e = ok ? cam_pmic(a[0], a[1], &v, na > 2) : EPERM;
++		snprintf(out, n, e ? "error %d" : "%02x", e ? e : v);
++	} else if (strcmp(op, "v") == 0 && na == 4) {
++		bool ok = false;
++		for (uint32_t i = 0; i < nsup; i++) {
++			ok = ok || (sup[4 * i] == a[0] && sup[4 * i + 1] == a[1] && sup[4 * i + 2] == a[2] && a[3] <= sup[4 * i + 3]);
++		}
++		snprintf(out, n, "%s", !ok ? "not allowed" : lavender_rpm_req("camera supply", a[0], a[1], &a[2], 1) ? "refused" : "ok");
++	} else if (op[0] == 'i' && (!have_cci || cam_reg(cci_dt[0]) == NULL)) {
++		snprintf(out, n, "no I2C controller");
++	} else if (strcmp(op, "i") == 0) {
++		uint32_t e = cci_start();
++		snprintf(out, n, "version %08x, reset %s", CCI(0), e ? "no answer" : "ok");
++	} else if (strcmp(op, "ir") == 0 && na == 5 && a[0] < 2 && a[2] >= 1 && a[2] <= 2 && a[4] >= 1 && a[4] <= 12) {
++		uint8_t b[12];
++		uint32_t k = cam_store(b, a[3], a[2]), e = cci_write(a[0], a[1], b, k);
++		if (e == 0) {
++			e = cci_read(a[0], a[1], b, a[4]);
++		}
++		if (e != 0) {
++			snprintf(out, n, "error %08x", e);
++			return;
++		}
++		out[0] = 0;
++		for (uint32_t i = 0; i < a[4]; i++) {
++			len += (uint32_t)snprintf(out + len, n - len, "%02x", b[i]);
++		}
++	} else if (strcmp(op, "iw") == 0 && na >= 6 && a[0] < 2 && a[2] >= 1 && a[2] <= 2 && a[3] >= 1 && a[3] <= 4) {
++		uint32_t reg, v, done = 0;
++		for (uint32_t i = 0; i < 4; i++) {
++			(void)cam_arg(&args, &v);
++		}
++		while (cam_arg(&args, &reg) && cam_arg(&args, &v)) {
++			uint8_t b[8];
++			uint32_t k = cam_store(b, reg, a[2]);
++			k += cam_store(b + k, v, a[3]);
++			uint32_t e = cci_write(a[0], a[1], b, k);
++			if (e != 0) {
++				snprintf(out, n, "error %08x at %x; %u done", e, reg, done);
++				return;
++			}
++			done++;
++		}
++		snprintf(out, n, "ok %u", done);
++	} else if (strcmp(op, "m") == 0) {
++		if (cbuf == 0 && na == 1 && a[0] >= PAGE_SIZE && a[0] <= 0x4000000) {
++			uint32_t size = (uint32_t)round_page(a[0]);
++			if (kmem_alloc_contig(kernel_map, &cbuf, size, PAGE_MASK, (ppnum_t)(0xffffffffull >> PAGE_SHIFT), 0,
++			    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++				cbuf = 0;
++			} else {
++				cbuf_pa = (uint32_t)((uint64_t)pmap_find_phys(kernel_pmap, cbuf) << PAGE_SHIFT);
++				cbuf_size = size;
++				flush_dcache(cbuf, size, FALSE);
++			}
++		}
++		snprintf(out, n, "%08x %x", cbuf_pa, cbuf_size);
++	} else if (strcmp(op, "mr") == 0 && na == 2 && !(a[0] & 3) && a[0] < cbuf_size && a[1] <= (cbuf_size - a[0]) / 4) {
++		flush_dcache(cbuf + a[0], a[1] * 4, FALSE);
++		out[0] = 0;
++		for (uint32_t i = 0; i < a[1] && len + 9 < n; i++) {
++			len += (uint32_t)snprintf(out + len, n - len, "%08x", *(volatile uint32_t *)(cbuf + a[0] + 4 * i));
++		}
++	} else if (strcmp(op, "mw") == 0 && na >= 2) {
++		uint32_t v, off = a[0], done = 0;
++		(void)cam_arg(&args, &v);
++		while (cam_arg(&args, &v) && !(off & 3) && off < cbuf_size) {
++			*(volatile uint32_t *)(cbuf + off) = v;
++			flush_dcache(cbuf + off, 4, FALSE);
++			off += 4;
++			done++;
++		}
++		snprintf(out, n, "ok %u", done);
++	} else {
++		snprintf(out, n, "what?");
++	}
++}
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2054,6 +2054,7 @@
+ /* 0241: regions 2 and 3 are the GPU's microcode (sweet_gpu.c, tools/sweet-gpu.py) */
+ extern int sweet_gpu_fw_write(uint32_t region, uint32_t off, const uint8_t *p, uint32_t len);
+ extern void sweet_gpu_cmd(const char *c, char *out, size_t n);
++extern void sweet_cam_cmd(const char *c, char *out, size_t n);         /* 0387 */
+ 
+ /* region 1: metadata at off; region 0: image at ADSP_PA + off (8-byte aligned) */
+ static int
+@@ -6827,12 +6828,14 @@
+ 			ud.seen = true;                         /* 0352 */
+ 			if (strncmp((const char *)buf + 4, "usb", 3) == 0) {    /* 0352; not logged: it names the phone */
+ 				um_command((const char *)buf + 4 + (buf[7] == ' ' ? 4 : 3), reply + 4, sizeof(reply) - 4);
++			} else if (strncmp((const char *)buf + 4, "cam ", 4) == 0) {     /* 0387; not logged: thousands */
++				sweet_cam_cmd((const char *)buf + 8, reply + 4, sizeof(reply) - 4);
+ 			} else if (adsp_card && strncmp((const char *)buf + 4, "gpu", 3) != 0) {
+ 				snprintf(reply + 4, sizeof(reply) - 4, "busy: the ADSP is being started from the card");
+ 			} else {
+ 				adsp_cmd((const char *)buf + 4, reply + 4, sizeof(reply) - 4);
+ 			}
+-			if (strncmp((const char *)buf + 4, "usb", 3) != 0 && strncmp((const char *)buf + 4, "gpu fread ", 10) != 0 && strncmp((const char *)buf + 4, "gpu snapread ", 13) != 0) {
++			if (strncmp((const char *)buf + 4, "usb", 3) != 0 && strncmp((const char *)buf + 4, "cam ", 4) != 0 && strncmp((const char *)buf + 4, "gpu fread ", 10) != 0 && strncmp((const char *)buf + 4, "gpu snapread ", 13) != 0) {
+ 				printf("SWEET ADSP: %s -> %s\n", (const char *)buf + 4, reply + 4);
+ 			}
+ 			rlen = 4 + strlen(reply + 4);
