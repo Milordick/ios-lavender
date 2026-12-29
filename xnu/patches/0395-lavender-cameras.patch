@@ -1,0 +1,131 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0395: several cameras (the front one is channel 2)
+
+diff --git a/iokit/Kernel/arm/SweetCamIn.cpp b/iokit/Kernel/arm/SweetCamIn.cpp
+--- a/iokit/Kernel/arm/SweetCamIn.cpp
++++ b/iokit/Kernel/arm/SweetCamIn.cpp
+@@ -85,9 +85,15 @@
+  * u16 gain @0x6c, u32 sensor width @0x84, height @0x88.
+  */
+ #define CAMIN_MAX_CONFIGS 16
+-static uint32_t camin_config[CAMIN_MAX_CONFIGS][4];
+-static uint32_t camin_configs;
+-static uint32_t camin_exposure[4];
++/*
++ * 0395: several cameras. The plug-in's table for a platform it does not know (ours) has the back camera as channel 0 and the front one
++ * as channel 2. /camera "sensors" has the sensor ID iOS is told for each channel, 0 where there is none; "configs" and "exposure" are
++ * channel 0's, "configs-N" and "exposure-N" those of channel N.
++ */
++#define CAMIN_MAX_CHANNELS 6
++static struct camin_one {
++	uint32_t sensor, configs, config[CAMIN_MAX_CONFIGS][4], exposure[4];
++} camin_channel[CAMIN_MAX_CHANNELS];
+ 
+ static void
+ camin_read_configs(void)
+@@ -96,19 +102,33 @@
+ 	if (e == NULL) {
+ 		return;
+ 	}
+-	OSData *d = OSDynamicCast(OSData, e->getProperty("configs"));
+-	if (d != NULL && d->getLength() <= sizeof(camin_config) && d->getLength() % sizeof(camin_config[0]) == 0) {
+-		memcpy(camin_config, d->getBytesNoCopy(), d->getLength());
+-		camin_configs = d->getLength() / sizeof(camin_config[0]);
++	OSData *d = OSDynamicCast(OSData, e->getProperty("sensors"));
++	if (d != NULL && d->getLength() >= 4 && d->getLength() <= 4 * CAMIN_MAX_CHANNELS && d->getLength() % 4 == 0) {
++		camin_channels = d->getLength() / 4;
++		for (uint32_t i = 0; i < camin_channels; i++) {
++			camin_channel[i].sensor = ((const uint32_t *)d->getBytesNoCopy())[i];
++		}
++	}
++	for (uint32_t i = 0; i < camin_channels && i < CAMIN_MAX_CHANNELS; i++) {
++		struct camin_one *c = &camin_channel[i];
++		char name[24];
++		snprintf(name, sizeof(name), i ? "configs-%u" : "configs", i);
++		d = OSDynamicCast(OSData, e->getProperty(name));
++		if (d != NULL && d->getLength() <= sizeof(c->config) && d->getLength() % sizeof(c->config[0]) == 0) {
++			memcpy(c->config, d->getBytesNoCopy(), d->getLength());
++			c->configs = d->getLength() / sizeof(c->config[0]);
++		}
++		snprintf(name, sizeof(name), i ? "exposure-%u" : "exposure", i);
++		(void)sweet_dt_words("IODeviceTree:/camera", name, c->exposure, 4);
++		IOLog("SWEET CAM: channel %u: sensor %#x, %u configurations\n", i, c->sensor, c->configs);
+ 	}
+ 	e->release();
+-	(void)sweet_dt_words("IODeviceTree:/camera", "exposure", camin_exposure, 4);
+ }
+ 
+ static void
+-camin_answer_config(uint8_t *buf, uint32_t i)
+-{
+-	const uint32_t *c = camin_config[i];
++camin_answer_config(uint8_t *buf, const struct camin_one *ch, uint32_t i)
++{
++	const uint32_t *c = ch->config[i];
+ 	uint8_t *p = buf + 0x10;
+ 	bzero(p, 0xa0);
+ 	*(uint16_t *)(p + 0x04) = (uint16_t)c[0];
+@@ -118,10 +138,10 @@
+ 	*(uint16_t *)(p + 0x0c) = (uint16_t)(c[3] << 8);
+ 	*(uint16_t *)(p + 0x0e) = 1 << 8;
+ 	*(uint32_t *)(p + 0x44) = 1;
+-	*(uint32_t *)(p + 0x60) = camin_exposure[0];
+-	*(uint32_t *)(p + 0x64) = camin_exposure[1];
+-	*(uint32_t *)(p + 0x68) = camin_exposure[2];
+-	*(uint16_t *)(p + 0x6c) = (uint16_t)camin_exposure[3];
++	*(uint32_t *)(p + 0x60) = ch->exposure[0];
++	*(uint32_t *)(p + 0x64) = ch->exposure[1];
++	*(uint32_t *)(p + 0x68) = ch->exposure[2];
++	*(uint16_t *)(p + 0x6c) = (uint16_t)ch->exposure[3];
+ 	*(uint32_t *)(p + 0x84) = c[0];
+ 	*(uint32_t *)(p + 0x88) = c[1];
+ }
+@@ -501,16 +521,15 @@
+ 		break;
+ 	case 0x10d:             /* channel info: sensor ID, number of configs */
+ 		if (len >= 0x64) {
+-			*(uint32_t *)(buf + 0x20) = camin_sensor;
+-			*(uint32_t *)(buf + 0x60) = camin_configs ? camin_configs : 1;
+-		}
+-		IOLog("SWEET CAM: ISP op 0x10d channel %u -> sensor %#x, %u configs\n", a0, camin_sensor, camin_configs);
++			const struct camin_one *c = a0 < CAMIN_MAX_CHANNELS ? &camin_channel[a0] : NULL;
++			*(uint32_t *)(buf + 0x20) = c != NULL ? c->sensor : 0;
++			*(uint32_t *)(buf + 0x60) = c == NULL || c->sensor == 0 ? 0 : c->configs ? c->configs : 1;
++		}
+ 		break;
+ 	case 0x106:             /* camera configuration (channel, number) */
+-		if (len >= 0xb0 && a1 < camin_configs) {
+-			camin_answer_config(buf, a1);
+-		}
+-		IOLog("SWEET CAM: ISP op 0x106 channel %u config %u of %u\n", a0, a1, camin_configs);
++		if (len >= 0xb0 && a0 < CAMIN_MAX_CHANNELS && a1 < camin_channel[a0].configs) {
++			camin_answer_config(buf, &camin_channel[a0], a1);
++		}
+ 		break;
+ 	default:
+ 		if (camin_logs++ < CAMIN_MAX_LOGS) {
+@@ -604,8 +623,9 @@
+ 	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
+ 		bzero(args->structureOutput, args->structureOutputSize);
+ 		if (selector == 14 && args->structureOutputSize >= 0x10) {
+-			/* ISP_GetModuleParams: module present, setfile not needed */
+-			((uint8_t *)args->structureOutput)[4] = 1;
++			/* ISP_GetModuleParams(channel): module present, setfile not needed */
++			const uint64_t c = args->scalarInputCount > 0 ? args->scalarInput[0] : 0;
++			((uint8_t *)args->structureOutput)[4] = c < CAMIN_MAX_CHANNELS && camin_channel[c].sensor != 0;
+ 			((uint8_t *)args->structureOutput)[0xc] = camin_setfile ? 1 : 0;
+ 		}
+ 		if (selector == 13 && args->structureOutputSize >= 24) {
+@@ -627,9 +647,11 @@
+ 		return;
+ 	}
+ 	(void)sweet_dt_words("IODeviceTree:/torch", "milliamps", camin_ma, 2);
+-	camin_read_configs();
+ 	(void)PE_parse_boot_argn("sweetcamch", &camin_channels, sizeof(camin_channels));
+ 	(void)PE_parse_boot_argn("sweetcamsensor", &camin_sensor, sizeof(camin_sensor));
++	camin_channels = MIN(MAX(camin_channels, 1u), (uint32_t)CAMIN_MAX_CHANNELS);
++	camin_channel[0].sensor = camin_sensor;         /* a tree without "sensors" */
++	camin_read_configs();
+ 	(void)PE_parse_boot_argn("sweetcamsf", &camin_setfile, sizeof(camin_setfile));
+ 	camin_lock = IOLockAlloc();
+ 	AppleH10CamIn *cam = camin_lock != NULL ? OSTypeAlloc(AppleH10CamIn) : NULL;

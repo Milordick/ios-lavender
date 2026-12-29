@@ -179,6 +179,10 @@ def camera_node():
         ('configs', u32(4032, 3024, 0, 30, 4032, 3024, 0, 60, 4224, 2376, 0, 60, 2112, 1188, 1, 240, 4224, 2376, 0, 120,
                         2112, 2376, 0, 120, 4224, 3024, 0, 30, 4224, 3024, 0, 30, 2112, 1512, 1, 60)),
         ('exposure', u32(333333, 13, 25, 96)),                          # longest, shortest time (us), base ISO, most gain
+        # kernel 0395: the sensor ID iOS is told for each channel; the plug-in has the front camera as channel 2, this model's is 0x354
+        ('sensors', u32(0x343, 0, 0x354)),
+        ('configs-2', u32(3856, 2340, 0, 30, 3120, 2340, 0, 30, 3840, 2160, 0, 30, 3088, 2320, 0, 30, 3856, 1170, 1, 60)),
+        ('exposure-2', u32(333333, 13, 25, 96)),
         ('cci', u32(0xca0c000, 0x0f73f3f7)), ('cci-timing', u32(*fast, *fast)),
     ])
 

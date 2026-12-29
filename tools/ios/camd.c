@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -78,7 +79,8 @@ writer(void *arg)
 
 struct reg { uint32_t reg, val, ms; };
 struct mode { uint32_t w, h, line, frame, kbit; struct reg *r; uint32_t n; };
-static struct {
+#define CHANNELS 6
+static struct sensor {
 	uint32_t port, lanes, bus, addr, wide, clkcmd, clkbr, clkpin, reset, high[2], vdig;
 	uint32_t lines, gain, one, most, spare;
 	char order[8];
@@ -90,7 +92,10 @@ static struct {
 	struct { double r, b; } white[8];               /* red/green and blue/green of white paper, from blue to yellow light */
 	struct { double r, m[9]; } matrix[4];           /* sensor's colours -> sRGB in the light with that red/green */
 	uint32_t nwhite, nmatrix;
-} conf;
+	uint32_t framereg;                              /* a picture's length in lines: more for longer exposures */
+	uint32_t full;                                  /* up to this gain a photo is taken with all points */
+} sensors[CHANNELS], *now = &sensors[0];                /* by iOS's channel: 0 back, 2 front; the one in use */
+#define conf (*now)
 
 static bool
 answer(uint32_t op, uint32_t off, const char *hex)
@@ -111,11 +116,27 @@ settings(void)
 	struct reg r;
 	struct mode *m = NULL;
 	uint32_t op, off;
+	for (uint32_t i = 0; f != NULL && i < CHANNELS; i++) {
+		for (uint32_t k = 0; k < sensors[i].nmodes; k++) {
+			free(sensors[i].mode[k].r);
+		}
+	}
+	if (f != NULL) {
+		memset(sensors, 0, sizeof(sensors));
+	}
 	while (f != NULL && fgets(l, sizeof(l), f) != NULL) {
+		if (sscanf(l, "channel %u", &op) == 1) {
+			now = &sensors[op < CHANNELS ? op : 0];
+			m = NULL;
+			continue;
+		}
 		if (sscanf(l, "sensor %u %u %x %x %u", &conf.port, &conf.lanes, &conf.bus, &conf.addr, &conf.wide) == 5 ||
 		    sscanf(l, "clock %x %x %u", &conf.clkcmd, &conf.clkbr, &conf.clkpin) == 3 ||
 		    sscanf(l, "pins %u %u %u %x", &conf.reset, &conf.high[0], &conf.high[1], &conf.vdig) == 4 ||
 		    sscanf(l, "expose %x %x %x %x %u %7s", &conf.lines, &conf.gain, &conf.one, &conf.most, &conf.spare, conf.order) == 6) {
+			continue;
+		}
+		if (sscanf(l, "full %u", &conf.full) == 1 || sscanf(l, "frame %x", &conf.framereg) == 1) {
 			continue;
 		}
 		double d[10];
@@ -154,8 +175,30 @@ settings(void)
 	if (f != NULL) {
 		fclose(f);
 	}
-	say("settings: %u modes, %u start-up registers, lens %x, %u whites, %u matrices", conf.nmodes, conf.ninit, conf.lens, conf.nwhite, conf.nmatrix);
-	return conf.nmodes != 0;
+	bool any = false;
+	for (uint32_t i = 0; i < CHANNELS; i++) {
+		now = &sensors[i];
+		if (conf.nmodes != 0) {
+			any = true;
+			say("settings of channel %u: %u modes, %u start-up registers, lens %x, %u whites, %u matrices", i, conf.nmodes, conf.ninit, conf.lens,
+			    conf.nwhite, conf.nmatrix);
+		}
+	}
+	now = &sensors[0];
+	return any;
+}
+
+/* is the file another one than at the last call? */
+static bool
+new_settings(void)
+{
+	static struct timespec at;
+	struct stat st;
+	if (stat("/private/var/sweet-camera.conf", &st) != 0 || (st.st_mtimespec.tv_sec == at.tv_sec && st.st_mtimespec.tv_nsec == at.tv_nsec)) {
+		return false;
+	}
+	at = st.st_mtimespec;
+	return true;
 }
 
 /* ---- the hardware ---- */
@@ -365,11 +408,17 @@ receiver_off(void)
 	CLR(MMCC + 0x1f0, 1);
 }
 
+/* how long the receiver waits at the start of a line, by the link's speed */
+static uint32_t
+settle(const struct mode *m)
+{
+	return (uint32_t)((85000 + 6000000000ull / m->kbit) / 5000 - 6);
+}
+
 static void
 receiver_on(const struct mode *m, uint32_t ping, uint32_t pong)
 {
 	const uint32_t p = conf.port, n = conf.lanes, b = 0xc824000 + 0x1000 * p, d = 0xca30000 + 0x400 * p, i = ROUTER, v = FRONT;
-	const uint32_t settle = (uint32_t)((85000 + 6000000000ull / m->kbit) / 5000 - 6);
 	/* receiver */
 	WR(0xca00120 + 4 * p, p);
 	WR(b + 0x800, 1);
@@ -377,7 +426,7 @@ receiver_on(const struct mode *m, uint32_t ping, uint32_t pong)
 	WR(b + 0x800, 0, b + 0x814, 0x80 | (n == 4 ? 0x55 : 5), b + 0x818, 1, b + 0x81c, 2, b + 0x800, 0);
 	for (uint32_t k = 0; k <= n; k++) {
 		const uint32_t o = b + 0x100 * (k < n ? 2 * k : 7);
-		WR(o, 0xd7, o + 4, 8, o + 8, settle, o + 0x10, 0x52, o + 0x2c, 1, o + 0x30, 2, o + 0x34, 3, o + 0x38, 1, o + 0x1c, 0xa,
+		WR(o, 0xd7, o + 4, 8, o + 8, settle(m), o + 0x10, 0x52, o + 0x2c, 1, o + 0x30, 2, o + 0x34, 3, o + 0x38, 1, o + 0x1c, 0xa,
 		    o + 0x3c, 0xb8);
 	}
 	WR(b + 0x700, 0xc0, b + 0x70c, 0xa5, b + 0x728, 4);
@@ -430,7 +479,7 @@ receiver_on(const struct mode *m, uint32_t ping, uint32_t pong)
 #define FREE  64
 static struct pool { uint32_t id, n, given, w, h, fmt, planes; IOSurfaceRef free[FREE]; } pools[POOLS];
 static uint32_t npools;
-static int want = -1;                                   /* the camera is to run */
+static int want = -1;                                   /* the channel of the camera that is to run, or -1 */
 
 static void
 take(const uint8_t *b)
@@ -495,20 +544,21 @@ struct area { double x, y, w, h; };
 static struct area view = { 0, 0, 1, 1 }, bright, sharp;
 static uint32_t aim = 3;                                /* op 0x8206: 3 focus by itself, 2 where the finger pointed, else leave it */
 static double balance[3] = { 1.8, 1, 1.6 };
-static int32_t gains[3], matrix[9];                     /* 1024 = 1 */
 static uint8_t gamma8[1024];
 static double means[3];                                 /* measured, over black, of 1023 */
-static uint8_t *luma, *chroma;                          /* Y; Cb and Cr */
-static uint32_t across, down;                           /* their size */
-static bool every;                                      /* a photo: colours for each 2 x 2 points; else for each point */
-static int at_red, at_blue, at_g0, at_g1;               /* places in a square of 2 x 2 points */
+/* a developed picture: brightness, and colours (Cb, Cr) for each point, or in a photo for each 2 x 2 points */
+struct picture { uint8_t *luma, *chroma; uint32_t w, h; bool photo; };
+/* how to develop: factors of the colours and matrix (1024 = 1), places of the colours in a square of 2 x 2 points */
+struct look { int32_t gains[3], matrix[9]; int at_red, at_blue, at_g0, at_g1; };
+static struct look look;
+static double digital = 1;                              /* when the sensor can do no more */
 
 static void
 curves(void)
 {
 	const double full = 1023.0 / (1023 - BLACK);
 	for (int c = 0; c < 3; c++) {
-		gains[c] = (int32_t)(1024 * full * balance[c] / balance[1] + 0.5);
+		look.gains[c] = (int32_t)(1024 * full * digital * balance[c] / balance[1] + 0.5);
 	}
 	/* the matrix for the light, between those of the two nearest */
 	const double at = balance[1] / balance[0];
@@ -526,18 +576,18 @@ curves(void)
 		}
 	}
 	for (int i = 0; i < 9; i++) {
-		matrix[i] = (int32_t)(1024 * m[i] + (m[i] < 0 ? -0.5 : 0.5));
+		look.matrix[i] = (int32_t)(1024 * m[i] + (m[i] < 0 ? -0.5 : 0.5));
 	}
 	for (int i = 0; i < 1024 && gamma8[1023] == 0; i++) {
-		const double x = i / 1023.0;
+		const double t = i / 1023.0, x = 1.7 * t / (1 + 0.7 * t);     /* lifts the dark and middle parts, keeps white */
 		gamma8[i] = (uint8_t)(255 * (x < 0.018 ? 4.5 * x : 1.099 * __builtin_pow(x, 0.45) - 0.099) + 0.5);
 	}
 	for (int i = 0; i < 4; i++) {
-		at_red = conf.order[i] == 'R' ? i : at_red;
-		at_blue = conf.order[i] == 'B' ? i : at_blue;
+		look.at_red = conf.order[i] == 'R' ? i : look.at_red;
+		look.at_blue = conf.order[i] == 'B' ? i : look.at_blue;
 	}
-	at_g0 = conf.order[0] == 'G' ? 0 : 1;
-	at_g1 = conf.order[2] == 'G' ? 2 : 3;
+	look.at_g0 = conf.order[0] == 'G' ? 0 : 1;
+	look.at_g1 = conf.order[2] == 'G' ? 2 : 3;
 }
 
 /* a line of the sensor: packed 10 bits, four high bytes and one with the low bits */
@@ -561,11 +611,11 @@ within(int32_t v)
 
 /* a line of points: white made white, the sensor's colours turned into sRGB, the curve of a screen; o: three lines of 8 bits */
 static void
-finish(const uint16_t *restrict r, const uint16_t *restrict g, const uint16_t *restrict b, uint8_t *restrict R, uint8_t *restrict G, uint8_t *restrict B, uint32_t n)
+finish(const struct look *k_, const uint16_t *restrict r, const uint16_t *restrict g, const uint16_t *restrict b, uint8_t *restrict R, uint8_t *restrict G, uint8_t *restrict B, uint32_t n)
 {
 	enum { N = 256 };
 	int32_t t[3][N];
-	const int32_t *M = matrix;
+	const int32_t *M = k_->matrix, *gains = k_->gains;
 	for (uint32_t x = 0; x < n; x += N) {
 		const uint32_t k = n - x < N ? n - x : N;
 		for (uint32_t i = 0; i < k; i++) {
@@ -601,117 +651,125 @@ colour(uint8_t *restrict c, const uint8_t *restrict r, const uint8_t *restrict g
 	}
 }
 
-#define WIDEST 4096
+#define WIDEST 4608
 enum { BANDS = 8 };
 
 /* the preview: one point for each 2 x 2 sensor points */
 static void
-develop(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride)
+develop(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride, struct picture *p)
 {
-	across = w / 2;
-	down = h / 2;
-	every = false;
+	p->w = w / 2;
+	p->h = h / 2;
+	p->photo = false;
 	dispatch_apply(BANDS, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t band) {
 		uint16_t two[2][WIDEST], c[3][WIDEST / 2];
 		uint8_t o[3][WIDEST / 2];
-		for (uint32_t y = (uint32_t)(down * band / BANDS); y < down * (band + 1) / BANDS; y++) {
+		const uint32_t n = p->w;
+		for (uint32_t y = (uint32_t)(p->h * band / BANDS); y < p->h * (band + 1) / BANDS; y++) {
 			unpack(two[0], raw + 2 * y * stride, w);
 			unpack(two[1], raw + (2 * y + 1) * stride, w);
-			const uint16_t *R = two[at_red / 2] + at_red % 2, *B = two[at_blue / 2] + at_blue % 2, *G0 = two[0] + at_g0, *G1 = two[1] + at_g1 % 2;
-			for (uint32_t x = 0; x < across; x++) {
+			const uint16_t *R = two[look.at_red / 2] + look.at_red % 2, *B = two[look.at_blue / 2] + look.at_blue % 2;
+			const uint16_t *G0 = two[0] + look.at_g0, *G1 = two[1] + look.at_g1 % 2;
+			for (uint32_t x = 0; x < n; x++) {
 				c[0][x] = R[2 * x];
 				c[1][x] = (uint16_t)((G0[2 * x] + G1[2 * x] + 1) / 2);
 				c[2][x] = B[2 * x];
 			}
-			finish(c[0], c[1], c[2], o[0], o[1], o[2], across);
-			brightness(luma + y * across, o[0], o[1], o[2], across);
-			colour(chroma + 2 * y * across, o[0], o[1], o[2], across);
+			finish(&look, c[0], c[1], c[2], o[0], o[1], o[2], n);
+			brightness(p->luma + y * n, o[0], o[1], o[2], n);
+			colour(p->chroma + 2 * y * n, o[0], o[1], o[2], n);
 		}
 	});
 }
 
 /*
  * A photo: every point. Green where the sensor has none comes from its neighbours along the smoother direction, helped by the
- * point's own colour; red and blue from their difference to green, which changes slowly.
+ * point's own colour; red and blue from their difference to green, which changes slowly. A few lines at a time, so that they stay in
+ * the processor's cache. Beyond the edges the picture is mirrored: the pattern of colours goes on.
  */
-static void
-develop_photo(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride)
+#define ROWS 32
+#define EDGE 4                                          /* points beside a line; 3 lines above and below */
+static uint32_t
+mirrored(int32_t y, uint32_t h)
 {
-	across = w;
-	down = h;
-	uint16_t *s = malloc(2ul * w * h), *g = malloc(2ul * w * h);
-	if (s == NULL || g == NULL) {
-		free(s);
-		free(g);
-		develop(raw, w, h, stride);
-		return;
-	}
-	every = true;
-	const dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
-	dispatch_apply(BANDS, q, ^(size_t band) {
-		for (uint32_t y = (uint32_t)(h * band / BANDS); y < h * (band + 1) / BANDS; y++) {
-			unpack(s + y * w, raw + y * stride, w);
+	return (uint32_t)(y < 0 ? -y : y >= (int32_t)h ? 2 * (int32_t)h - 2 - y : y);
+}
+
+static bool
+develop_photo(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride, const struct look *k, struct picture *p)
+{
+	const uint32_t row = w + 2 * EDGE;
+	__block bool ok = true;
+	p->w = w;
+	p->h = h;
+	p->photo = true;
+	dispatch_apply((h + ROWS - 1) / ROWS, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t piece) {
+		const int32_t first = (int32_t)piece * ROWS, last = first + ROWS < (int32_t)h ? first + ROWS : (int32_t)h;
+		uint16_t *lines = malloc(2ul * row * (ROWS + 6 + ROWS + 2) + 4ul * row);
+		if (lines == NULL) {
+			ok = false;
+			return;
 		}
-	});
-	dispatch_apply(BANDS, q, ^(size_t band) {
-		for (uint32_t y = (uint32_t)(h * band / BANDS); y < h * (band + 1) / BANDS; y++) {
-			const uint16_t *l = s + y * w;
-			uint16_t *o = g + y * w;
-			memcpy(o, l, 2 * w);
-			if (y < 2 || y + 2 >= h) {
-				for (uint32_t x = 0; x < w; x++) {
-					o[x] = l[(x & ~1u) + (y % 2 ? at_g1 % 2 : at_g0)];
-				}
-				continue;
+		uint16_t *greens = lines + (size_t)row * (ROWS + 6), *mix = greens + (size_t)row * (ROWS + 2);
+#define LINE(y)  (lines + (size_t)((y) - first + 3) * row + EDGE)
+#define GREEN(y) (greens + (size_t)((y) - first + 1) * row + EDGE)
+		for (int32_t y = first - 3; y < last + 3; y++) {
+			uint16_t *l = LINE(y);
+			unpack(l, raw + (size_t)mirrored(y, h) * stride, w);
+			for (uint32_t x = 1; x <= EDGE; x++) {
+				l[-(int32_t)x] = l[x];
+				l[w - 1 + x] = l[w - 1 - x];
 			}
-			const uint32_t first = 1 - (uint32_t)(y % 2 ? at_g1 % 2 : at_g0);       /* the points that are not green */
-			const uint16_t *u = l - w, *d = l + w, *uu = l - 2 * w, *dd = l + 2 * w;
-			for (uint32_t x = first + 2; x + 2 < w; x += 2) {
+		}
+		for (int32_t y = first - 1; y < last + 1; y++) {
+			const uint16_t *restrict l = LINE(y), *restrict u = LINE(y - 1), *restrict d = LINE(y + 1), *restrict uu = LINE(y - 2), *restrict dd = LINE(y + 2);
+			uint16_t *restrict o = GREEN(y);
+			const int32_t green = (y & 1) ? k->at_g1 % 2 : k->at_g0;
+			for (int32_t x = -2; x < (int32_t)w + 2; x++) {
 				const int32_t ch = 2 * l[x] - l[x - 2] - l[x + 2], cv = 2 * l[x] - uu[x] - dd[x];
 				const int32_t eh = abs(l[x - 1] - l[x + 1]) + abs(ch), ev = abs(u[x] - d[x]) + abs(cv);
-				const int32_t vh = (l[x - 1] + l[x + 1]) / 2 + ch / 4, vv = (u[x] + d[x]) / 2 + cv / 4;
-				o[x] = (uint16_t)within(eh < ev ? vh : ev < eh ? vv : (vh + vv) / 2);
+				const int32_t vh = (l[x - 1] + l[x + 1]) * 2 + ch, vv = (u[x] + d[x]) * 2 + cv;         /* four times */
+				const int32_t v = within((eh < ev ? 2 * vh : ev < eh ? 2 * vv : vh + vv) >> 3);
+				o[x] = (uint16_t)((x & 1) == green ? l[x] : v);
 			}
-			o[first] = l[first + 1];
-			o[w - 2 + first] = l[w - 3 + first];
 		}
-	});
-	dispatch_apply(BANDS, q, ^(size_t band) {
-		uint16_t c[2][WIDEST];
+		uint16_t *c[2] = { mix, mix + row };
 		uint8_t o[3][WIDEST], half[3][WIDEST / 2];
-		for (uint32_t y = (uint32_t)(h * band / BANDS); y < h * (band + 1) / BANDS; y++) {
-			const uint16_t *gl = g + y * w;
-			for (int k = 0; k < 2; k++) {           /* red, blue */
-				const uint32_t px = (uint32_t)(k ? at_blue : at_red) % 2, py = (uint32_t)(k ? at_blue : at_red) / 2;
-				/* the lines above and below that have this colour, and in them the points left and right */
-				uint32_t ya = y % 2 == py ? y : y > 0 ? y - 1 : y + 1, yb = y % 2 == py ? y : y + 1 < h ? y + 1 : y - 1;
-				const uint16_t *sa = s + ya * w, *ga = g + ya * w, *sb = s + yb * w, *gb = g + yb * w;
-				for (uint32_t x = 0; x < w; x++) {
-					const uint32_t xa = x % 2 == px ? x : x > 0 ? x - 1 : x + 1, xb = x % 2 == px ? x : x + 1 < w ? x + 1 : x - 1;
-					const int32_t e = (sa[xa] - ga[xa]) + (sa[xb] - ga[xb]) + (sb[xa] - gb[xa]) + (sb[xb] - gb[xb]);
-					c[k][x] = (uint16_t)within(gl[x] + e / 4);
+		for (int32_t y = first; y < last; y++) {
+			const uint16_t *restrict g = GREEN(y);
+			for (int q = 0; q < 2; q++) {           /* red, blue */
+				const int at = q ? k->at_blue : k->at_red;
+				const int32_t px = at % 2, a = (y & 1) == at / 2 ? y : y - 1, b = (y & 1) == at / 2 ? y : y + 1;
+				const uint16_t *restrict sa = LINE(a), *restrict ga = GREEN(a), *restrict sb = LINE(b), *restrict gb = GREEN(b);
+				uint16_t *restrict to = c[q];
+				for (int32_t x = 0; x < (int32_t)w; x++) {
+					const int32_t here = sa[x] - ga[x] + sb[x] - gb[x];
+					const int32_t beside = sa[x - 1] - ga[x - 1] + sb[x - 1] - gb[x - 1] + sa[x + 1] - ga[x + 1] + sb[x + 1] - gb[x + 1];
+					to[x] = (uint16_t)within(g[x] + (((x & 1) == px ? 2 * here : beside) >> 2));
 				}
 			}
-			finish(c[0], gl, c[1], o[0], o[1], o[2], w);
-			brightness(luma + y * w, o[0], o[1], o[2], w);
+			finish(k, c[0], g, c[1], o[0], o[1], o[2], w);
+			brightness(p->luma + (size_t)y * w, o[0], o[1], o[2], w);
 			if (y % 2 == 0) {
-				for (int k = 0; k < 3; k++) {
+				for (int q = 0; q < 3; q++) {
 					for (uint32_t x = 0; x < w / 2; x++) {
-						half[k][x] = (uint8_t)((o[k][2 * x] + o[k][2 * x + 1] + 1) / 2);
+						half[q][x] = (uint8_t)((o[q][2 * x] + o[q][2 * x + 1] + 1) / 2);
 					}
 				}
-				colour(chroma + y / 2 * w, half[0], half[1], half[2], w / 2);
+				colour(p->chroma + (size_t)y / 2 * w, half[0], half[1], half[2], w / 2);
 			}
 		}
+#undef LINE
+#undef GREEN
+		free(lines);
 	});
-	free(s);
-	free(g);
+	return ok;
 }
 
 static void
-paint(IOSurfaceRef s)
+paint(IOSurfaceRef s, const struct picture *p)
 {
-	const uint32_t w = across, h = down;
+	const uint32_t w = p->w, h = p->h;
 	if (IOSurfaceGetPlaneCount(s) < 2 || IOSurfaceLock(s, 0, NULL) != 0) {
 		return;
 	}
@@ -720,12 +778,12 @@ paint(IOSurfaceRef s)
 	const uint32_t sx = (w << 16) / W, sy = (h << 16) / H, step = sx < sy ? sx : sy;
 	const int32_t x0 = (int32_t)(((w << 16) - step * W) / 2), y0 = (int32_t)(((h << 16) - step * H) / 2);
 	if (Y != NULL && C != NULL) {
-		scale(Y, IOSurfaceGetBytesPerRowOfPlane(s, 0), W, H, luma, w, w, h, x0 + (int32_t)step / 2 - 32768, y0 + (int32_t)step / 2 - 32768, step, step, 1);
-		if (every) {                            /* the colours' plane has half as many points: a photo */
-			scale(C, IOSurfaceGetBytesPerRowOfPlane(s, 1), W / 2, H / 2, chroma, w, w / 2, h / 2, x0 / 2 + (int32_t)step / 2 - 32768,
+		scale(Y, IOSurfaceGetBytesPerRowOfPlane(s, 0), W, H, p->luma, w, w, h, x0 + (int32_t)step / 2 - 32768, y0 + (int32_t)step / 2 - 32768, step, step, 1);
+		if (p->photo) {                         /* the colours' plane has half as many points */
+			scale(C, IOSurfaceGetBytesPerRowOfPlane(s, 1), W / 2, H / 2, p->chroma, w, w / 2, h / 2, x0 / 2 + (int32_t)step / 2 - 32768,
 			    y0 / 2 + (int32_t)step / 2 - 32768, step, step, 2);
 		} else {
-			scale(C, IOSurfaceGetBytesPerRowOfPlane(s, 1), W / 2, H / 2, chroma, 2 * w, w, h, x0 + (int32_t)step - 32768,
+			scale(C, IOSurfaceGetBytesPerRowOfPlane(s, 1), W / 2, H / 2, p->chroma, 2 * w, w, h, x0 + (int32_t)step - 32768,
 			    y0 + (int32_t)step - 32768, 2 * step, 2 * step, 2);
 		}
 	}
@@ -734,23 +792,54 @@ paint(IOSurfaceRef s)
 
 /* exposure: the measured part's brightness; first the time, then the gain */
 static uint32_t lines, gain;                            /* as the sensor has them; 0: not told since it was switched on */
+static bool fresh, settled;                             /* just started: larger steps; the brightness is about right */
 
+static void
+set_exposure(const struct mode *m, uint32_t l, uint32_t g)
+{
+	const uint32_t f = l + conf.spare > m->frame ? l + conf.spare : m->frame;
+	if (conf.wide == 2) {
+		(void)i2c((struct reg[]){ { conf.framereg, f, 0 }, { conf.lines, l, 0 }, { conf.gain, g, 0 } }, 3);
+	} else {                                        /* OmniVision: registers of a byte, lines in sixteenths */
+		(void)i2c((struct reg[]){ { conf.framereg, f >> 8, 0 }, { conf.framereg + 1, f & 255, 0 }, { conf.lines - 1, l >> 12, 0 },
+		    { conf.lines, l >> 4 & 255, 0 }, { conf.lines + 1, l << 4 & 0xf0, 0 }, { conf.gain, g >> 8, 0 }, { conf.gain + 1, g & 255, 0 } }, 7);
+	}
+	lines = l;
+	gain = g;
+}
+
+/*
+ * More light, in this order: a longer time at 30 pictures a second; gain to 4; a longer time down to 15 a second; the rest of the
+ * gain; at last the numbers are multiplied.
+ */
+#define SLOWER  2
+#define DIGITAL 3.0
 static void
 expose(const struct mode *m)
 {
 	static double e = 400;                          /* lines at gain 1 */
-	const double mean = means[1], aim = 190, top = m->frame - conf.spare;
-	const double k = aim / (mean < 4 ? 4 : mean);
+	const double mean = means[1] * digital, aim_ = 200, top = m->frame - conf.spare, longest = conf.framereg != 0 ? SLOWER * top : top;
+	const double k = aim_ / (mean < 2 ? 2 : mean), one = conf.one;
+	settled = k < 1.25 && k > 0.8;
 	if (k > 1.1 || k < 0.9) {
-		e *= k > 2 ? 1.6 : k < 0.5 ? 0.6 : __builtin_pow(k, 0.5);
+		e *= fresh ? (k > 6 ? 6 : k < 0.25 ? 0.25 : k) : k > 2 ? 1.6 : k < 0.5 ? 0.6 : __builtin_pow(k, 0.5);
 	}
-	const double most = top * conf.most / conf.one;
+	const double sensor = longest * conf.most / one, most = sensor * DIGITAL;
 	e = e < 4 ? 4 : e > most ? most : e;
-	const uint32_t l = (uint32_t)(e < top ? e : top), g = (uint32_t)(e < top ? conf.one : conf.one * e / top);
-	if (conf.lines != 0 && (l != lines || g != gain)) {
-		(void)i2c((struct reg[]){ { conf.lines, l, 0 }, { conf.gain, g, 0 } }, 2);
-		lines = l;
-		gain = g;
+	settled |= e >= most;
+	double l = e < top ? e : top, g = e / l;
+	if (g > 4) {
+		l = e / 4 < longest ? e / 4 : longest;
+		g = e / l;
+	}
+	const double d = g > conf.most / one ? g * one / conf.most : 1;
+	const uint32_t gi = (uint32_t)(g / d * one), li = (uint32_t)l;
+	if (d != digital) {
+		digital = d;
+		curves();
+	}
+	if (conf.lines != 0 && (li != lines || gi != gain)) {
+		set_exposure(m, li, gi);
 	}
 }
 
@@ -793,7 +882,7 @@ measure(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride)
 			double c[3] = { 0 };
 			uint32_t top = 0;
 			for (uint32_t k = 0; k < 8; k += 2) {
-				const uint32_t R = two[at_red / 2][x + k + at_red % 2], B = two[at_blue / 2][x + k + at_blue % 2], G = two[0][x + k + at_g0];
+				const uint32_t R = two[look.at_red / 2][x + k + look.at_red % 2], B = two[look.at_blue / 2][x + k + look.at_blue % 2], G = two[0][x + k + look.at_g0];
 				c[0] += R;
 				c[1] += G;
 				c[2] += B;
@@ -835,29 +924,42 @@ measure(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride)
 	const double r = white[0] / white[1], b = white[2] / white[1];
 	double wr, wb;
 	from_line = conf.nwhite >= 2 ? nearest(r, b, &wr, &wb) : 0;     /* lamps are often greener than the list: r and b stay as measured */
-	const double f = balance[1] * r * balance[0] > 1.25 || balance[1] * r * balance[0] < 0.8 ? 0.25 : 0.08;
+	const double f = fresh ? 1 : balance[1] * r * balance[0] > 1.25 || balance[1] * r * balance[0] < 0.8 ? 0.25 : 0.08;
 	balance[0] += (1 / r - balance[0]) * f;
 	balance[2] += (1 / b - balance[2]) * f;
 	curves();
 }
 
 /*
- * Focus. The lens stops at places from near to far; at each the picture's fine differences are added up, and the place with the most
- * wins: first in big steps, then in small ones about the best. Again when iOS says a finger pointed somewhere, or when the picture
- * has changed and come to rest.
+ * Focus. The lens goes from far to near, a step with each picture, and the picture's fine differences are added up; the place with the
+ * most wins. What is seen in a picture is the lens's place of two pictures before. First big steps over the whole way, then small ones
+ * about the best place: the sharp part is narrower than a big step. Again when iOS says a finger pointed somewhere, or when the
+ * picture has changed and come to rest.
  */
+#define STEPS 15
+#define FINE  5                                         /* small steps in a big one */
 static struct {
-	int state;                                      /* 0 at rest, 1 big steps, 2 small steps */
-	uint32_t place, best, wait, from, to, step, falling, quiet, moved;
-	double most, rest, light, last;
+	int state;                                      /* 0 at rest, 1 big steps, 2 small steps, 3 going to the best place */
+	uint32_t place, best, n, set[STEPS + 8], falling, quiet, moved, top_at, from, to, step;
+	double v[STEPS + 8], most, top, rest, last, light;
+	uint64_t began;
 } focus;
 static bool pointed;                                    /* a finger, since the last search */
 
 static bool
 lens(uint32_t place)
 {
+	static bool told;
+	if (place == focus.place) {
+		return true;
+	}
 	focus.place = place;
-	return conf.lens != 0 && strncmp(command("iw %x %x 1 1 3 %x 4 %x", conf.lensbus, conf.lens, place >> 8, place & 255), "ok", 2) == 0;
+	const bool ok = conf.lens != 0 && strncmp(command("iw %x %x 1 1 3 %x 4 %x", conf.lensbus, conf.lens, place >> 8, place & 255), "ok", 2) == 0;
+	if (!ok && !told) {
+		say("lens: %s", reply);
+		told = true;
+	}
+	return ok;
 }
 
 static double
@@ -876,7 +978,7 @@ sharpness(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride)
 	for (uint32_t y = Y0; y < Y1 && y < h; y += 4) {
 		unpack(l, raw + y * stride, w);
 		uint64_t a = 0, b = 0;
-		for (uint32_t x = X0 + (uint32_t)at_g0; x + 4 < X1 && x + 4 < w; x += 2) {
+		for (uint32_t x = X0 + (uint32_t)look.at_g0; x + 4 < X1 && x + 4 < w; x += 2) {
 			const int32_t d = l[x + 4] - l[x];
 			a += (uint64_t)(d * d);
 			b += l[x];
@@ -894,78 +996,112 @@ sharpness(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride)
 }
 
 static void
-search(uint32_t from, uint32_t to, uint32_t step, int state)
+sweep(int state, uint32_t from, uint32_t to, uint32_t step)
 {
 	focus.state = state;
+	focus.n = focus.falling = 0;
+	focus.top = 0;
 	focus.from = from;
 	focus.to = to;
 	focus.step = step;
-	focus.falling = 0;
-	focus.wait = 4;                                 /* a long way to the first place */
-	if (!lens(from)) {
-		static bool told;
-		if (!told) {
-			say("lens: %s", reply);
-			told = true;
-		}
-		focus.state = 0;
-	}
+	(void)lens(from);
 }
 
 static void
 refocus(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride, uint32_t number)
 {
 	static double light;
-	static char track[400];
-	if (conf.lens == 0 || number < 24) {
+	static char track[700];
+	const uint32_t step = (conf.high_ - conf.low + STEPS - 1) / STEPS;
+	if (conf.lens == 0 || (number < 30 && !settled) || number < 6) {
 		return;
 	}
 	const double v = sharpness(raw, w, h, stride);
-	if (focus.state == 0) {
+	const uint32_t i = focus.n++;
+	switch (focus.state) {
+	case 0: {
 		const bool still = v < focus.last * 1.15 && v > focus.last * 0.87;
 		const bool other = v > focus.rest * 1.5 || v < focus.rest * 0.67 || focus.light > light * 1.5 || focus.light < light * 0.67;
 		focus.last = v;
 		focus.quiet = still ? focus.quiet + 1 : 0;
 		focus.moved = other ? focus.moved + 1 : 0;
-		if (pointed || focus.rest == 0 || (focus.moved > 8 && focus.quiet > 5 && (aim == 2 || aim == 3))) {
-			if (!pointed && aim == 2) {
-				aim = 3;                /* what the finger pointed at is gone */
-			}
-			pointed = false;
-			focus.most = 0;
-			track[0] = 0;
-			search(conf.low, conf.high_, (conf.high_ - conf.low) / 14, 1);
+		if (!pointed && focus.rest != 0 && (focus.moved <= 8 || focus.quiet <= 5 || (aim != 2 && aim != 3))) {
+			return;
 		}
+		if (!pointed && aim == 2) {
+			aim = 3;                        /* what the finger pointed at is gone */
+		}
+		pointed = false;
+		focus.began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		track[0] = 0;
+		sweep(1, conf.low, conf.high_, step);
 		return;
 	}
-	if (focus.wait-- != 0) {                        /* the lens moves, and pictures from before are on their way */
+	case 1:
+	case 2: {
+		if (i < (uint32_t)focus.state) {        /* the way to the first place; it is longer the second time */
+			return;
+		}
+		const uint32_t q = i - (uint32_t)focus.state;
+		uint32_t next = q == 0 ? focus.from : focus.set[q - 1] + focus.step;
+		next = next > focus.to ? focus.to : next;
+		focus.set[q] = next;
+		(void)lens(next);
+		if (q < 2) {
+			return;
+		}
+		const uint32_t k = q - 2, at = focus.set[k];
+		focus.v[k] = v;
+		snprintf(track + strlen(track), sizeof(track) - strlen(track), " %u:%.1f", at, v);
+		if (v > focus.top) {
+			focus.top = v;
+			focus.top_at = k;
+			focus.falling = 0;
+		} else if (v < focus.top * 0.75) {
+			focus.falling++;
+		}
+		if (focus.falling < 3 && at < focus.to && q + 1 < STEPS + 8) {
+			return;
+		}
+		/* between the steps: the top of a parabola through the best and its neighbours */
+		const uint32_t b = focus.top_at;
+		double off = 0, least = focus.top;
+		if (b > 0 && b < k) {
+			const double l = focus.v[b - 1], c = focus.v[b], d = focus.v[b + 1], curve = l - 2 * c + d;
+			off = curve < 0 ? (l - d) / (2 * curve) : 0;
+			off = off < -0.5 ? -0.5 : off > 0.5 ? 0.5 : off;
+		}
+		focus.best = (uint32_t)((double)focus.set[b] + off * focus.step);
+		for (uint32_t n = 0; n <= k; n++) {
+			least = focus.v[n] < least ? focus.v[n] : least;
+		}
+		if (focus.state == 1 && focus.top >= 1.15 * least) {
+			snprintf(track + strlen(track), sizeof(track) - strlen(track), ";");
+			sweep(2, focus.best > conf.low + step ? focus.best - step : conf.low,
+			    focus.best + step < conf.high_ ? focus.best + step : conf.high_, step / FINE);
+			return;
+		}
+		if (focus.state == 1) {      /* noise, or nothing to see: some metres away */
+			focus.best = conf.low + (conf.high_ - conf.low) / 6;
+		}
+		focus.state = 3;
+		focus.n = 0;
+		(void)lens(focus.best);
 		return;
 	}
-	snprintf(track + strlen(track), sizeof(track) - strlen(track), " %u:%.0f", focus.place, v);
-	if (v > focus.most) {
+	default:
+		if (i < 3) {
+			return;
+		}
 		focus.most = v;
-		focus.best = focus.place;
-		focus.falling = 0;
-	} else if (v < focus.most * 0.75) {
-		focus.falling++;
+		break;
 	}
-	if (focus.place + focus.step <= focus.to && focus.falling < 3) {
-		focus.wait = 2;
-		(void)lens(focus.place + focus.step);
-		return;
-	}
-	if (focus.state == 1) {
-		const uint32_t s = focus.step;
-		focus.most = 0;
-		search(focus.best > conf.low + s ? focus.best - s : conf.low, focus.best + s < conf.high_ ? focus.best + s : conf.high_, s / 4, 2);
-		return;
-	}
-	(void)lens(focus.best);
 	focus.state = 0;
 	focus.rest = focus.last = focus.most;
 	focus.quiet = focus.moved = 0;
 	light = focus.light;
-	say("focus %s at %u:%s", aim == 3 ? "in the middle" : "where the finger pointed", focus.best, track);
+	say("focus %s at %u (%.1f) in %u ms:%s", aim == 3 ? "in the middle" : "where the finger pointed", focus.best, focus.most,
+	    (uint32_t)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - focus.began) / 1000000), track);
 }
 
 /* ---- the camera's own thread ---- */
@@ -991,8 +1127,9 @@ photo_wanted(void)
 }
 
 static void
-finished(uint32_t number, uint64_t when, bool photo)
+finished(uint32_t number, uint64_t when, const struct picture *p)
 {
+	const bool photo = p->photo;
 	struct { uint32_t result, n; uint64_t v[16]; } a = { 0, 2, { 0 } };
 	IOSurfaceRef got[14];
 	uint32_t n = 0;
@@ -1011,7 +1148,7 @@ finished(uint32_t number, uint64_t when, bool photo)
 	for (uint32_t i = 0; i < n; i++) {
 		a.v[a.n++] = IOSurfaceGetID(got[i]);
 		if (IOSurfaceGetPlaneCount(got[i]) >= 2) {
-			paint(got[i]);
+			paint(got[i], p);
 		} else if (IOSurfaceLock(got[i], 0, NULL) == 0) {
 			/* the frame's data: {u32, u64 time, u32 number, u32 sections, u32 offset of each section or 0} */
 			uint8_t *d = IOSurfaceGetBaseAddress(got[i]);
@@ -1027,29 +1164,165 @@ finished(uint32_t number, uint64_t when, bool photo)
 	if (photo && n != 0) {
 		say("photo: picture %u, %u buffers handed back, %x", number, n, e);
 	} else if (!photo && (number < 5 || number % 300 == 0)) {
-		say("picture %u: %u buffers handed back, %x; mean R %u G %u B %u, white %.2f %.2f (%.3f off), %u lines, gain %x, lens %u", number, n, e, (uint32_t)means[0], (uint32_t)means[1], (uint32_t)means[2],
-		    balance[0], balance[2], from_line, lines, gain, focus.place);
+		say("picture %u: %u buffers handed back, %x; mean R %u G %u B %u, white %.2f %.2f (%.3f off), %u lines, gain %x x %.1f, lens %u", number, n, e, (uint32_t)means[0], (uint32_t)means[1], (uint32_t)means[2],
+		    balance[0], balance[2], from_line, lines, gain, digital, focus.place);
 	}
 	for (uint32_t i = 0; i < n; i++) {
 		CFRelease(got[i]);
 	}
 }
 
+#define DONE (1 << 8)                                   /* the front end's interrupt: a picture is in memory */
+static uint32_t
+row_of(const struct mode *m)
+{
+	return (m->w * 10 / 8 + 7) / 8 * 8;
+}
+
+/* waits for the end of a picture; when it was */
+static kern_return_t
+arrived(uint32_t ms, uint64_t *when)
+{
+	uint64_t in[3] = { FRONT + 0x6c, DONE, ms }, out[2] = { 0 };
+	uint32_t n = 2;
+	const kern_return_t e = IOConnectCallScalarMethod(cam, 3, in, 3, out, &n);
+	if (e == 0) {
+		WR(FRONT + 0x64, DONE, FRONT + 0x58, 1);
+	}
+	*when = out[1];
+	return e;
+}
+
+/* another mode of the running sensor: it stops at the end of a picture, the receiver stays as it is */
+static bool
+change(const struct mode *from, const struct mode *m, uint32_t ping, uint32_t pong)
+{
+	const struct reg go = { 0x100, conf.wide == 2 ? 0x100 : 1, 0 }, halt = { 0x100, 0, 0 };
+	uint64_t when;
+	bool ok = i2c(&halt, 1);
+	(void)arrived(150, &when);
+	usleep(3000);
+	if (m->kbit != from->kbit) {
+		for (uint32_t k = 0; k <= conf.lanes; k++) {
+			WR(0xc824000 + 0x1000 * conf.port + 0x100 * (k < conf.lanes ? 2 * k : 7) + 8, settle(m));
+		}
+	}
+	WR(FRONT + 0xa4, ping, FRONT + 0xac, pong, FRONT + 0x80, 1, FRONT + 0x4ac, 2, FRONT + 0x64, DONE, FRONT + 0x58, 1);
+	ok = ok && i2c(m->r, m->n);
+	if (lines != 0) {
+		set_exposure(m, lines, gain);
+	}
+	return i2c(&go, 1) && ok;
+}
+
+/* green over black, on average: a point of many */
+static double
+mean_of(const uint8_t *raw, const struct mode *m)
+{
+	uint16_t l[WIDEST];
+	double sum = 0;
+	uint32_t n = 0;
+	for (uint32_t y = 0; y < m->h; y += 32) {
+		unpack(l, raw + y * row_of(m), m->w);
+		for (uint32_t x = (uint32_t)look.at_g0; x < m->w; x += 16, n++) {
+			sum += l[x];
+		}
+	}
+	const double v = sum / n - BLACK;
+	return v < 1 ? 1 : v;
+}
+
+/*
+ * A photo. In good light the sensor's mode with all points is switched on for a picture or two; in poor light the preview's mode is
+ * better, which adds up four points each. The developing is done beside the preview, which goes on meanwhile.
+ */
+static _Atomic bool developing;
+
+static void
+photo(const struct mode *m, const uint8_t *raw, uint32_t number, uint64_t when)
+{
+	const struct mode *f = &conf.mode[0];
+	const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	const double before = mean_of(raw, m);
+	const bool all = f->w > m->w && row_of(f) * f->h <= memory_size && gain <= conf.full * conf.one;
+	double after = before;
+	uint32_t looked = 0;
+	if (all) {
+		(void)change(m, f, memory_pa, memory_pa);
+		for (; looked < 3; looked++) {
+			if (arrived(400, &when) != 0) {
+				say("photo: no picture in the mode with all points");
+				after = 0;
+				break;
+			}
+			IOConnectCallScalarMethod(cam, 4, (uint64_t[]){ 0, row_of(f) * f->h }, 2, NULL, NULL);
+			const double v = mean_of(memory, f);
+			if (looked != 0 && v < after * 1.05 && v > after * 0.95) {
+				break;
+			}
+			after = v;
+		}
+		raw = memory;
+	}
+	const struct mode *u = all && after != 0 ? f : m;
+	const uint32_t size = row_of(u) * u->h;
+	uint8_t *copy = all && after == 0 ? NULL : malloc(size);
+	struct picture p = { malloc(u->w * u->h), malloc(u->w * u->h / 2), 0, 0, true };
+	if (copy != NULL) {
+		memcpy(copy, raw, size);
+	}
+	const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	if (all) {
+		(void)change(f, m, memory_pa, memory_pa + row_of(m) * m->h);
+	}
+	if (copy == NULL || p.luma == NULL || p.chroma == NULL) {
+		say("photo: no memory");
+		free(copy);
+		free(p.luma);
+		free(p.chroma);
+		return;
+	}
+	/* the modes may differ in brightness: as the preview was */
+	struct look k = look;
+	double by = u == f ? before / after : 1;
+	by = by > 4 ? 4 : by < 0.7 ? 0.7 : by;
+	for (int i = 0; i < 3; i++) {
+		k.gains[i] = (int32_t)(k.gains[i] * by);
+	}
+	const uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	const uint32_t w = u->w, h = u->h, row = row_of(u);
+	developing = true;
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		struct picture q = p;
+		const uint64_t t3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		if (develop_photo(copy, w, h, row, &k, &q)) {
+			const uint64_t t4 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+			finished(number, when, &q);
+			say("photo of %u x %u: brightness %.0f, preview's %.0f; %u looks; taken in %.0f ms, back in %.0f, developed in %.0f, written in %.0f", w, h,
+			    after, before, looked, (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t4 - t3) / 1e6, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t4) / 1e6);
+		}
+		free(copy);
+		free(q.luma);
+		free(q.chroma);
+		developing = false;
+	});
+}
+
 static void
 run(const struct mode *m)
 {
-	const uint32_t stride = (m->w * 10 / 8 + 7) / 8 * 8, size = stride * m->h;
-	const uint32_t bit = 1 << 8;
+	const uint32_t stride = row_of(m), size = stride * m->h;
+	static struct picture p;
 	if (memory == NULL || size * 2 > memory_size) {
 		say("no memory for pictures");
 		sleep(1);
 		return;
 	}
-	free(luma);
-	free(chroma);
-	luma = calloc(1, m->w * m->h);                  /* room for a photo */
-	chroma = calloc(1, m->w * m->h / 2);
-	if (luma == NULL || chroma == NULL || m->w > WIDEST) {
+	free(p.luma);
+	free(p.chroma);
+	p.luma = calloc(1, m->w / 2 * (m->h / 2));
+	p.chroma = calloc(2, m->w / 2 * (m->h / 2));
+	if (p.luma == NULL || p.chroma == NULL || m->w > WIDEST) {
 		say("no room");
 		sleep(1);
 		return;
@@ -1061,26 +1334,25 @@ run(const struct mode *m)
 	receiver_on(m, memory_pa, memory_pa + size);
 	const struct reg first = conf.init[0], go = { 0x100, conf.wide == 2 ? 0x100 : 1, 0 }, halt = { 0x100, 0, 0 };
 	bool ok = i2c(&first, 1) && usleep(10000) == 0 && i2c(conf.init + 1, conf.ninit - 1) && i2c(m->r, m->n) && i2c(&go, 1);
-	say("sensor started: %s", ok ? "yes" : "no");
+	say("sensor of channel %u started: %s", (uint32_t)(now - sensors), ok ? "yes" : "no");
 	for (uint32_t i = 0; ok && i < conf.nlens; i++) {
 		if (strncmp(command("iw %x %x 1 1 %x %x", conf.lensbus, conf.lens, conf.lensinit[i].reg, conf.lensinit[i].val), "ok", 2) != 0) {
 			say("lens: %s", reply);
 		}
 		usleep(1000 + 1000 * conf.lensinit[i].ms);
 	}
-	focus.state = 0;
-	focus.rest = 0;
+	memset(&focus, 0, sizeof(focus));
 	view = (struct area){ 0, 0, 1, 1 };
 	aim = 3;
-	pointed = false;
+	pointed = settled = false;
+	fresh = true;
 	uint32_t number = 0, late = 0;
 	while (ok) {
 		pthread_mutex_lock(&lock);
-		ok = want == 1;
+		ok = want == (int)(now - sensors);
 		pthread_mutex_unlock(&lock);
-		uint64_t in[3] = { FRONT + 0x6c, bit, 500 }, out[2] = { 0 };
-		uint32_t n = 2;
-		const kern_return_t e = IOConnectCallScalarMethod(cam, 3, in, 3, out, &n);
+		uint64_t when;
+		const kern_return_t e = arrived(500, &when);
 		if (!ok) {
 			break;
 		}
@@ -1091,39 +1363,26 @@ run(const struct mode *m)
 			}
 			continue;
 		}
-		WR(FRONT + 0x64, bit, FRONT + 0x58, 1);
 		const uint32_t done = rd(FRONT + 0x338) & 1 ? 0 : 1;
 		IOConnectCallScalarMethod(cam, 4, (uint64_t[]){ done * size, size }, 2, NULL, NULL);
 		const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		const uint8_t *raw = memory + done * size;
-		develop(raw, m->w, m->h, stride);
+		develop(raw, m->w, m->h, stride, &p);
 		const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-		finished(number, out[1], false);
-		if (photo_wanted()) {
-			static uint8_t *copy;                   /* the sensor writes on meanwhile */
-			static uint32_t copied;
-			if (copied < size) {
-				free(copy);
-				copy = malloc(size);
-				copied = copy != NULL ? size : 0;
-			}
-			if (copy != NULL) {
-				memcpy(copy, raw, size);
-				develop_photo(copy, m->w, m->h, stride);
-			}
-			const uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-			finished(number, out[1], true);
-			say("  photo: copied and developed in %.1f ms", (t2 - t1) / 1e6);
+		finished(number, when, &p);
+		const uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		if (!developing && focus.state == 0 && photo_wanted()) {
+			photo(m, raw, number, when);
 		} else {
 			refocus(raw, m->w, m->h, stride, number);
 			if (number % 3 == 2 && focus.state == 0) {
 				measure(raw, m->w, m->h, stride);
 				expose(m);
+				fresh = number < 12;
 			}
 		}
 		if (number < 5 || number % 300 == 0) {
-			say("  half %u; developed in %.1f ms, handed on in %.1f ms", done, (t1 - t0) / 1e6,
-			    (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t1) / 1e6);
+			say("  half %u; developed in %.1f ms, handed on in %.1f ms", done, (t1 - t0) / 1e6, (t2 - t1) / 1e6);
 		}
 		number++;
 	}
@@ -1132,8 +1391,8 @@ run(const struct mode *m)
 	sensor_power(false);
 	say("camera off after %u pictures", number);
 	pthread_mutex_lock(&lock);
-	if (want == 1 && number == 0) {
-		want = 0;
+	if (want == (int)(now - sensors) && number == 0) {
+		want = -1;
 	}
 	pthread_mutex_unlock(&lock);
 }
@@ -1145,11 +1404,19 @@ camera(void *arg)
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 	for (;;) {
 		pthread_mutex_lock(&lock);
-		while (want != 1) {
+		while (want < 0) {
 			pthread_cond_wait(&changed, &lock);
 		}
+		if (new_settings()) {
+			settings();
+		}
+		if (now != &sensors[want]) {
+			now = &sensors[want];
+			balance[0] = 1.8;
+			balance[2] = 1.6;
+		}
 		pthread_mutex_unlock(&lock);
-		run(&conf.mode[conf.nmodes > 2 ? 2 : 0]);
+		run(&conf.mode[conf.nmodes > 2 ? 2 : conf.nmodes - 1]);
 	}
 	return NULL;
 }
@@ -1197,7 +1464,8 @@ main(void)
 		sleep(60);
 		return 1;
 	}
-	bool ok = settings();
+	(void)new_settings();
+	const bool ok = settings();
 	if (sscanf(command("m 1000000"), "%x %x", &memory_pa, &memory_size) == 2 && memory_size != 0) {
 		mach_vm_address_t at = 0;
 		mach_vm_size_t n = 0;
@@ -1223,13 +1491,19 @@ main(void)
 		const uint32_t kind = (uint32_t)out[0], a = (uint32_t)out[1], b = (uint32_t)out[2];
 		if (kind == 1) {
 			hex("sel", a, b, d, n);
+			const uint32_t channel = d[0] < CHANNELS && n >= 8 ? d[0] : 0;
 			if (a == 0x3a) {
-				if (ok) {
-					order(1);
+				if (ok && sensors[channel].nmodes != 0) {
+					order((int)channel);
 				}
 			} else if (a == 0x3b) {
-				order(0);
-				forget();
+				pthread_mutex_lock(&lock);
+				const bool this = want == (int)channel;
+				pthread_mutex_unlock(&lock);
+				if (this) {
+					order(-1);
+					forget();
+				}
 			}
 		} else if (kind == 2) {
 			uint16_t v[4] = { 0 };
