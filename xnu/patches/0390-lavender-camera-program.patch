@@ -1,0 +1,464 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0390: a program on the phone runs the camera
+
+diff --git a/iokit/Kernel/arm/SweetCamIn.cpp b/iokit/Kernel/arm/SweetCamIn.cpp
+--- a/iokit/Kernel/arm/SweetCamIn.cpp
++++ b/iokit/Kernel/arm/SweetCamIn.cpp
+@@ -22,6 +22,9 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <pexpert/pexpert.h>
++#include <kern/clock.h>
++#include <sys/errno.h>
++#include <sys/param.h>
+ 
+ extern "C" int lavender_torch_set(uint32_t ma);
+ extern "C" void proc_selfname(char *buf, int size);
+@@ -123,8 +126,81 @@
+ 	*(uint32_t *)(p + 0x88) = c[1];
+ }
+ 
++/*
++ * 0390: the camera itself is run by a program (/private/var/sweet-camd, root) that knows sensors and picture formats from its files;
++ * the kernel only hands on. It opens a client of type 'swcm' (one at a time):
++ *   sel 0  text in -> text out: the commands of sweet_cam.c (allowed registers, supplies and buses are those of /camera)
++ *   sel 1  [ms] -> [kind, a, b], bytes: the next thing iOS asked for, in order. Kind 1: selector a with b numbers (u64 each, then the
++ *          structure); 2: command a of b bytes; 3: b buffers of 0x38 bytes (selector 6); 4: iOS's client a (a number) closed
++ *   sel 2  {u32 result, u32 n, u64 values[n]}: a finished frame, to whom selector 6 named
++ *   sel 3  [register, mask, ms] -> [value, mach time]: waits for one of the bits
++ *   sel 4  [offset, length]: the hardware has written that part of the picture memory
++ *   sel 5  {u32 op, u32 offset, bytes}: what iOS's command op gets back at that place from now on; op | 0x10000: selector op's structure
++ *   memory 0: the picture memory (after the command "m SIZE")
++ */
++extern "C" void sweet_cam_cmd(const char *c, char *out, size_t n);
++extern "C" bool sweet_cam_memory(vm_offset_t *va, uint32_t *size);
++extern "C" void sweet_cam_forget(uint32_t off, uint32_t n);
++extern "C" int sweet_cam_wait(uint32_t pa, uint32_t mask, uint32_t ms, uint32_t *v);
++
++#define CAMIN_PROGRAM   0x7377636d              /* 'swcm' */
++#define CAMIN_EVENTS    128
++#define CAMIN_BYTES     1024
++#define CAMIN_ANSWERS   32
++struct camin_event { uint32_t kind, a, b, n; uint8_t d[CAMIN_BYTES]; };
++struct camin_answer { uint32_t op, off, n; uint8_t d[256]; };
++static IOLock *camin_lock;
++static camin_event *camin_ring;                 /* there while the program is */
++static uint32_t camin_in, camin_out, camin_lost, camin_nanswers;
++static camin_answer camin_answers[CAMIN_ANSWERS];
++static OSAsyncReference64 camin_ref;            /* where finished frames go */
++static class AppleH10CamInUserClient *camin_receiver;
++
++static void
++camin_tell(uint32_t kind, uint32_t a, uint32_t b, const void *d1, size_t n1, const void *d2, size_t n2)
++{
++	IOLockLock(camin_lock);
++	if (camin_ring != NULL && camin_in - camin_out < CAMIN_EVENTS) {
++		camin_event *e = &camin_ring[camin_in % CAMIN_EVENTS];
++		n1 = MIN(n1, sizeof(e->d));
++		n2 = MIN(n2, sizeof(e->d) - n1);
++		e->kind = kind;
++		e->a = a;
++		e->b = b;
++		e->n = (uint32_t)(n1 + n2);
++		if (n1) {
++			memcpy(e->d, d1, n1);
++		}
++		if (n2) {
++			memcpy(e->d + n1, d2, n2);
++		}
++		camin_in++;
++		IOLockWakeup(camin_lock, &camin_in, true);
++	} else if (camin_ring != NULL) {
++		camin_lost++;
++	}
++	IOLockUnlock(camin_lock);
++}
++
++/* what the program wants said in answer to op */
++static void
++camin_fill(uint32_t op, uint8_t *to, size_t len)
++{
++	IOLockLock(camin_lock);
++	for (uint32_t i = 0; i < camin_nanswers; i++) {
++		const camin_answer *a = &camin_answers[i];
++		if (a->op == op && a->off < len) {
++			memcpy(to + a->off, a->d, MIN(a->n, len - a->off));
++		}
++	}
++	IOLockUnlock(camin_lock);
++}
++
+ class AppleH10CamIn : public IOService {
+ 	OSDeclareDefaultStructors(AppleH10CamIn);
++public:
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+ };
+ OSDefineMetaClassAndStructors(AppleH10CamIn, IOService);
+ 
+@@ -141,6 +217,214 @@
+ };
+ OSDefineMetaClassAndStructors(AppleH10CamInUserClient, IOUserClient);
+ 
++class SweetCameraClient : public IOUserClient {
++	OSDeclareDefaultStructors(SweetCameraClient);
++	void leave(void);
++public:
++	bool fRuns;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(SweetCameraClient, IOUserClient);
++
++IOReturn
++AppleH10CamIn::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler)
++{
++	if (type != CAMIN_PROGRAM) {
++		return IOService::newUserClient(owningTask, securityID, type, properties, handler);
++	}
++	if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
++		return kIOReturnNotPrivileged;
++	}
++	camin_event *ring = IONewZeroData(camin_event, CAMIN_EVENTS);
++	SweetCameraClient *c = OSTypeAlloc(SweetCameraClient);
++	IOReturn e = ring == NULL || c == NULL || !c->initWithTask(owningTask, securityID, type) ? kIOReturnNoMemory : kIOReturnSuccess;
++	if (e == kIOReturnSuccess) {
++		IOLockLock(camin_lock);
++		if (camin_ring != NULL) {
++			e = kIOReturnExclusiveAccess;
++		} else {
++			camin_ring = ring;
++			camin_in = camin_out = camin_lost = camin_nanswers = 0;
++			c->fRuns = true;
++			ring = NULL;
++		}
++		IOLockUnlock(camin_lock);
++	}
++	if (e == kIOReturnSuccess && !c->attach(this)) {
++		e = kIOReturnError;
++	} else if (e == kIOReturnSuccess && !c->start(this)) {
++		c->detach(this);
++		e = kIOReturnError;
++	}
++	if (ring != NULL) {
++		IODeleteData(ring, camin_event, CAMIN_EVENTS);
++	}
++	if (e != kIOReturnSuccess) {
++		OSSafeReleaseNULL(c);
++		return e;
++	}
++	IOLog("SWEET CAM: the camera program is there\n");
++	*handler = c;
++	return kIOReturnSuccess;
++}
++
++void
++SweetCameraClient::leave(void)
++{
++	camin_event *ring = NULL;
++	IOLockLock(camin_lock);
++	if (fRuns) {
++		fRuns = false;
++		ring = camin_ring;
++		camin_ring = NULL;
++		camin_nanswers = 0;
++		IOLockWakeup(camin_lock, &camin_in, false);
++	}
++	IOLockUnlock(camin_lock);
++	if (ring != NULL) {
++		IODeleteData(ring, camin_event, CAMIN_EVENTS);
++		IOLog("SWEET CAM: the camera program is gone\n");
++	}
++}
++
++IOReturn
++SweetCameraClient::clientClose(void)
++{
++	leave();
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++SweetCameraClient::free(void)
++{
++	leave();
++	IOUserClient::free();
++}
++
++IOReturn
++SweetCameraClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	vm_offset_t va;
++	uint32_t size;
++	if (type != 0 || !sweet_cam_memory(&va, &size)) {
++		return kIOReturnNotReady;
++	}
++	*memory = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)va, size, kIODirectionInOut, kernel_task);
++	*options = 0;
++	return *memory != NULL ? kIOReturnSuccess : kIOReturnNoMemory;
++}
++
++IOReturn
++SweetCameraClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	const uint8_t *in = (const uint8_t *)args->structureInput;
++	const uint32_t nin = in != NULL ? args->structureInputSize : 0;
++	const uint64_t *s = args->scalarInput;
++	uint64_t *o = args->scalarOutput;
++	switch (selector) {
++	case 0: {
++		const char *text = (const char *)in;
++		if (nin < 2 || text[nin - 1] != 0 || args->structureOutput == NULL || args->structureOutputSize < 64) {
++			return kIOReturnBadArgument;
++		}
++		char *out = (char *)args->structureOutput;
++		out[0] = 0;
++		sweet_cam_cmd(text, out, args->structureOutputSize);
++		args->structureOutputSize = (uint32_t)strnlen(out, args->structureOutputSize - 1) + 1;
++		return kIOReturnSuccess;
++	}
++	case 1: {
++		if (args->scalarInputCount != 1 || args->scalarOutputCount != 3 || args->structureOutput == NULL ||
++		    args->structureOutputSize < CAMIN_BYTES) {
++			return kIOReturnBadArgument;
++		}
++		AbsoluteTime until;
++		clock_interval_to_deadline((uint32_t)MIN(s[0], 10000ull), kMillisecondScale, (uint64_t *)&until);
++		IOReturn e = kIOReturnSuccess;
++		IOLockLock(camin_lock);
++		while (fRuns && camin_in == camin_out && e == kIOReturnSuccess) {
++			int w = IOLockSleepDeadline(camin_lock, &camin_in, until, THREAD_ABORTSAFE);
++			e = w == THREAD_AWAKENED ? kIOReturnSuccess : w == THREAD_TIMED_OUT ? kIOReturnTimeout : kIOReturnAborted;
++		}
++		if (!fRuns) {
++			e = kIOReturnNotOpen;
++		} else if (camin_in != camin_out) {
++			const camin_event *v = &camin_ring[camin_out++ % CAMIN_EVENTS];
++			o[0] = v->kind;
++			o[1] = v->a;
++			o[2] = v->b;
++			memcpy(args->structureOutput, v->d, v->n);
++			args->structureOutputSize = v->n;
++			e = kIOReturnSuccess;
++		}
++		IOLockUnlock(camin_lock);
++		return e;
++	}
++	case 2: {
++		uint32_t h[2];
++		io_user_reference_t v[16];
++		if (nin < sizeof(h)) {
++			return kIOReturnBadArgument;
++		}
++		memcpy(h, in, sizeof(h));
++		if (h[1] > 16 || nin != sizeof(h) + 8 * h[1]) {
++			return kIOReturnBadArgument;
++		}
++		memcpy(v, in + sizeof(h), 8 * h[1]);
++		IOReturn e = kIOReturnNotOpen;
++		IOLockLock(camin_lock);
++		if (camin_ref[0] != 0) {
++			e = sendAsyncResult64WithOptions(camin_ref, (IOReturn)h[0], v, h[1], kIOUserNotifyOptionCanDrop);
++		}
++		IOLockUnlock(camin_lock);
++		return e;
++	}
++	case 3: {
++		if (args->scalarInputCount != 3 || args->scalarOutputCount != 2) {
++			return kIOReturnBadArgument;
++		}
++		uint32_t v = 0;
++		int e = sweet_cam_wait((uint32_t)s[0], (uint32_t)s[1], (uint32_t)MIN(s[2], 2000ull), &v);
++		o[0] = v;
++		o[1] = mach_absolute_time();
++		return e == 0 ? kIOReturnSuccess : e == ETIMEDOUT ? kIOReturnTimeout : kIOReturnNotPermitted;
++	}
++	case 4:
++		if (args->scalarInputCount != 2) {
++			return kIOReturnBadArgument;
++		}
++		sweet_cam_forget((uint32_t)s[0], (uint32_t)s[1]);
++		return kIOReturnSuccess;
++	case 5: {
++		uint32_t h[2], i;
++		if (nin < sizeof(h) || nin - sizeof(h) > sizeof(camin_answers[0].d)) {
++			return kIOReturnBadArgument;
++		}
++		memcpy(h, in, sizeof(h));
++		IOLockLock(camin_lock);
++		for (i = 0; i < camin_nanswers && (camin_answers[i].op != h[0] || camin_answers[i].off != h[1]); i++) {
++		}
++		if (i < CAMIN_ANSWERS) {
++			camin_answers[i].op = h[0];
++			camin_answers[i].off = h[1];
++			camin_answers[i].n = nin - sizeof(h);
++			memcpy(camin_answers[i].d, in + sizeof(h), nin - sizeof(h));
++			camin_nanswers = MAX(camin_nanswers, i + 1);
++		}
++		IOLockUnlock(camin_lock);
++		return i < CAMIN_ANSWERS ? kIOReturnSuccess : kIOReturnNoSpace;
++	}
++	default:
++		return kIOReturnUnsupported;
++	}
++}
++
+ bool
+ AppleH10CamInUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {
+@@ -154,7 +438,19 @@
+ IOReturn
+ AppleH10CamInUserClient::clientClose(void)
+ {
++	OSAsyncReference64 old = { 0 };
+ 	IOLog("SWEET CAM: user client closed%s\n", fLit ? ", its light goes out" : "");
++	camin_tell(4, (uint32_t)getRegistryEntryID(), 0, NULL, 0, NULL, 0);
++	IOLockLock(camin_lock);
++	if (camin_receiver == this) {
++		memcpy(old, camin_ref, sizeof(old));
++		bzero(camin_ref, sizeof(camin_ref));
++		camin_receiver = NULL;
++	}
++	IOLockUnlock(camin_lock);
++	if (old[0] != 0) {
++		releaseAsyncReference64(old);
++	}
+ 	if (fLit) {
+ 		fLit = false;
+ 		(void)lavender_torch_set(0);
+@@ -186,6 +482,12 @@
+ 	uint32_t a1 = len >= 16 ? *(uint32_t *)(buf + 12) : 0;
+ 	uint32_t a2 = len >= 20 ? *(uint32_t *)(buf + 16) : 0;
+ 	switch (op) {
++	case 0x003:             /* 0390: the clock of the frames' times, channels */
++		if (len >= 0x1c) {
++			*(uint32_t *)(buf + 8) = (uint32_t)gPEClockFrequencyInfo.timebase_frequency_hz;
++			*(uint32_t *)(buf + 12) = camin_channels;
++		}
++		break;
+ 	case 0x603:             /* EnableTorch(channel, level) */
+ 	case 0x605:             /* SetTorchManualLevel(channel, level) */
+ 		IOLog("SWEET CAM: torch op %#x channel %u level %u\n", op, a0, a1);
+@@ -226,6 +528,8 @@
+ 		camin_logs++;
+ 		IOLog("SWEET CAM:   op %#06x +20:%s\n", op, hex);
+ 	}
++	camin_fill(op, buf, len);
++	camin_tell(2, op, (uint32_t)len, buf, len, NULL, 0);
+ 	md->writeBytes(0, buf, len);     /* answered in place: status words stay 0 */
+ 	md->complete();
+ 	md->release();
+@@ -250,6 +554,33 @@
+ 	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
+ 		args->scalarOutput[i] = 0;
+ 	}
++	const void *in = args->structureInputDescriptor == NULL ? args->structureInput : NULL;
++	const size_t nin = in != NULL ? args->structureInputSize : 0;
++	if (selector == 6) {
++		/*
++		 * 0390: empty buffers. Each names a function and a value of the caller's {u64, u64, u32 surface, ...}, the same for all of a
++		 * receiver; a finished frame goes there through the port of this call.
++		 */
++		OSAsyncReference64 now = { 0 }, old = { 0 };
++		if (args->asyncWakePort != MACH_PORT_NULL && nin >= 0x38) {
++			const uint64_t *b = (const uint64_t *)in;
++			setAsyncReference64(now, args->asyncWakePort, (mach_vm_address_t)b[0], (io_user_reference_t)b[1], fTask);
++			IOLockLock(camin_lock);
++			memcpy(old, camin_ref, sizeof(old));
++			memcpy(camin_ref, now, sizeof(now));
++			camin_receiver = this;
++			IOLockUnlock(camin_lock);
++			if (old[0] != 0) {
++				releaseAsyncReference64(old);
++			}
++		}
++		for (size_t at = 0; at + 0x38 <= nin; at += 0x38 * 18) {
++			size_t n = MIN(nin - at, (size_t)(0x38 * 18)) / 0x38;
++			camin_tell(3, 0, (uint32_t)n, (const uint8_t *)in + at, n * 0x38, NULL, 0);
++		}
++	} else if (selector != 10 && selector != 5 && selector != 13) {
++		camin_tell(1, selector, args->scalarInputCount, args->scalarInput, args->scalarInputCount * 8, in, nin);
++	}
+ 	switch (selector) {
+ 	case 11:                /* ISP_PowerOnCamera */
+ 		camin_powered = true;
+@@ -277,6 +608,12 @@
+ 			((uint8_t *)args->structureOutput)[4] = 1;
+ 			((uint8_t *)args->structureOutput)[0xc] = camin_setfile ? 1 : 0;
+ 		}
++		if (selector == 13 && args->structureOutputSize >= 24) {
++			/* 0390: ISP_GetCameraTime: this moment by the host's, the frames' and the motion sensors' clock: all the same one */
++			uint64_t *t = (uint64_t *)args->structureOutput;
++			t[0] = t[1] = t[2] = mach_absolute_time();
++		}
++		camin_fill(selector | 0x10000, (uint8_t *)args->structureOutput, args->structureOutputSize);
+ 	}
+ 	return kIOReturnSuccess;
+ }
+@@ -294,7 +631,8 @@
+ 	(void)PE_parse_boot_argn("sweetcamch", &camin_channels, sizeof(camin_channels));
+ 	(void)PE_parse_boot_argn("sweetcamsensor", &camin_sensor, sizeof(camin_sensor));
+ 	(void)PE_parse_boot_argn("sweetcamsf", &camin_setfile, sizeof(camin_setfile));
+-	AppleH10CamIn *cam = OSTypeAlloc(AppleH10CamIn);
++	camin_lock = IOLockAlloc();
++	AppleH10CamIn *cam = camin_lock != NULL ? OSTypeAlloc(AppleH10CamIn) : NULL;
+ 	IOService *root = IOService::getResourceService();
+ 	if (cam == NULL || !cam->init() || root == NULL) {
+ 		OSSafeReleaseNULL(cam);
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -253,6 +253,48 @@
+ 	return e;
+ }
+ 
++/*
++ * 0390: for the camera program on the phone (AppleH10CamIn's root client): the picture memory, and waiting until one of the bits
++ * of an allowed register is set (every millisecond; the value, 0 after ms milliseconds).
++ */
++bool sweet_cam_memory(vm_offset_t *va, uint32_t *size);
++void sweet_cam_forget(uint32_t off, uint32_t n);
++int sweet_cam_wait(uint32_t pa, uint32_t mask, uint32_t ms, uint32_t *v);
++extern void IOSleep(unsigned int milliseconds);
++
++bool
++sweet_cam_memory(vm_offset_t *va, uint32_t *size)
++{
++	*va = cbuf;
++	*size = cbuf_size;
++	return cbuf != 0;
++}
++
++/* what the caches hold of it is old: the hardware has written there */
++void
++sweet_cam_forget(uint32_t off, uint32_t n)
++{
++	if (cbuf != 0 && off < cbuf_size && n <= cbuf_size - off) {
++		flush_dcache(cbuf + off, n, FALSE);
++	}
++}
++
++int
++sweet_cam_wait(uint32_t pa, uint32_t mask, uint32_t ms, uint32_t *v)
++{
++	volatile uint32_t *r = cam_ready() ? cam_reg(pa) : NULL;
++	if (r == NULL) {
++		return EPERM;
++	}
++	for (uint32_t i = 0; ((*v = *r) & mask) == 0; i++) {
++		if (i >= ms) {
++			return ETIMEDOUT;
++		}
++		IOSleep(1);
++	}
++	return 0;
++}
++
+ /* the next number (hexadecimal) of the command */
+ static bool
+ cam_arg(const char **c, uint32_t *v)
