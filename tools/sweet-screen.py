@@ -4,6 +4,7 @@
   sweet-screen.py snap OUT.png                       the screen, a quarter of the size (270x585)
   sweet-screen.py swipe X0 Y0 X1 Y1 [MS [HOLD]]      one finger, in the 1125x2436 frame (default 200 ms, no hold)
   sweet-screen.py tap X Y
+  sweet-screen.py doubletap X Y
 
 UDP 5142 as tools/sweet-file.py; the kernel answers the USB link only.
 """
@@ -71,5 +72,8 @@ elif 5 <= len(a) <= 7 and a[0] == 'swipe':
 elif len(a) == 3 and a[0] == 'tap':
     x, y = int(a[1]), int(a[2])
     print(swipe(x, y, x, y, 0, 60))
+elif len(a) == 3 and a[0] == 'doubletap':
+    x, y = int(a[1]), int(a[2])
+    print(swipe(x, y, x, y, 0, 40), swipe(x, y, x, y, 0, 40))
 else:
     sys.exit(__doc__)

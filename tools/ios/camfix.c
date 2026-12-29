@@ -2,8 +2,8 @@
  * sweet-camfix.dylib, in mediaserverd only (device tree: /baseband "sweet-inserted" and "sweet-var-mediaserverd").
  *
  * The camera's pictures are turned, cut and scaled for the screen by VideoToolbox's rotation session, which needs Apple's scaler
- * chip; there is none, and it has no other way. CMCapture reaches its functions through pointers: they get ones that do it here,
- * for 8-bit 4:2:0 pictures in two planes. Everything else still goes to VideoToolbox.
+ * chip; there is none, and it has no other way for a part of a picture (zoom). That function's start becomes a jump to the one here,
+ * for 8-bit 4:2:0 pictures in two planes. Whole pictures VideoToolbox turns itself.
  *
  * The node for the small pictures of the filters wants a Metal filter object and uses it unchecked. This service has no Metal
  * device (with one, its portrait and depth parts abort: they know Apple's GPUs only), so the node's preparation is left out.
@@ -20,8 +20,6 @@
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
-#include <mach-o/dyld.h>
-#include <mach-o/getsect.h>
 #include <objc/runtime.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -30,13 +28,12 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "hook.h"
 #include "scale.h"
 
 extern OSStatus VTPixelRotationSessionRotateSubImage(VTPixelRotationSessionRef, CVPixelBufferRef, CGRect, CVPixelBufferRef, CGRect);
-extern kern_return_t mach_vm_protect(vm_map_t, mach_vm_address_t, mach_vm_size_t, boolean_t, vm_prot_t);
 
-static OSStatus (*real_sub)(VTPixelRotationSessionRef, CVPixelBufferRef, CGRect, CVPixelBufferRef, CGRect);
-static OSStatus (*real_all)(VTPixelRotationSessionRef, CVPixelBufferRef, CVPixelBufferRef);
+#define NO_WAY (-12914)                                 /* kVTPixelRotationNotSupportedErr */
 
 static bool
 two_planes(CVPixelBufferRef b)
@@ -165,7 +162,7 @@ rotate_sub(VTPixelRotationSessionRef s, CVPixelBufferRef src, CGRect from, CVPix
 	bool done = false;
 
 	if (s == NULL || src == NULL || dst == NULL || !two_planes(src) || CVPixelBufferGetPixelFormatType(src) != CVPixelBufferGetPixelFormatType(dst)) {
-		return real_sub(s, src, from, dst, to);
+		return NO_WAY;
 	}
 	const int turned = angle(s);
 	const bool fh = set(s, kVTPixelRotationPropertyKey_FlipHorizontalOrientation), fv = set(s, kVTPixelRotationPropertyKey_FlipVerticalOrientation);
@@ -180,7 +177,13 @@ rotate_sub(VTPixelRotationSessionRef s, CVPixelBufferRef src, CGRect from, CVPix
 		CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
 	}
 	if (!done) {
-		return real_sub(s, src, from, dst, to);
+		static uint32_t refused;
+		if (refused++ < 20) {
+			fprintf(stderr, "sweet-camfix: not done: %.3fx%.3f at %.3f,%.3f of %zux%zu -> %.3fx%.3f at %.3f,%.3f of %zux%zu, %d degrees\n",
+			    from.size.width, from.size.height, from.origin.x, from.origin.y, CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src),
+			    to.size.width, to.size.height, to.origin.x, to.origin.y, CVPixelBufferGetWidth(dst), CVPixelBufferGetHeight(dst), turned);
+		}
+		return NO_WAY;
 	}
 	CVBufferPropagateAttachments(src, dst);
 	if (count++ % 300 == 0) {
@@ -191,53 +194,6 @@ rotate_sub(VTPixelRotationSessionRef s, CVPixelBufferRef src, CGRect from, CVPix
 		    (mach_absolute_time() - t0) * b.numer / b.denom / 1000);
 	}
 	return 0;
-}
-
-static OSStatus
-rotate_all(VTPixelRotationSessionRef s, CVPixelBufferRef src, CVPixelBufferRef dst)
-{
-	if (s == NULL || src == NULL || dst == NULL || !two_planes(src) || CVPixelBufferGetPixelFormatType(src) != CVPixelBufferGetPixelFormatType(dst)) {
-		return real_all(s, src, dst);
-	}
-	return rotate_sub(s, src, CGRectMake(0, 0, CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src)), dst,
-	    CGRectMake(0, 0, CVPixelBufferGetWidth(dst), CVPixelBufferGetHeight(dst)));
-}
-
-static bool
-point(uint64_t *slot, void *to)
-{
-	const mach_vm_address_t page = (uintptr_t)slot & ~(uintptr_t)(vm_page_size - 1);
-	if (mach_vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != 0) {
-		return false;
-	}
-	*slot = (uintptr_t)to;
-	return true;
-}
-
-/* CMCapture's stubs (adrp x16, ldr x16, br x16) name the pointers they go through, wherever the shared cache has put those */
-static void
-loaded(const struct mach_header *mh, intptr_t slide)
-{
-	Dl_info info;
-	(void)slide;
-	if (dladdr(mh, &info) == 0 || info.dli_fname == NULL || strstr(info.dli_fname, "/CMCapture.framework/") == NULL) {
-		return;
-	}
-	unsigned long n = 0;
-	const uint32_t *c = (const uint32_t *)getsectiondata((const struct mach_header_64 *)mh, "__TEXT", "__stubs", &n);
-	unsigned done = 0, failed = 0;
-	for (unsigned long i = 0; c != NULL && i + 2 < n / 4; i++) {
-		if ((c[i] & 0x9f00001f) != 0x90000010 || (c[i + 1] & 0xffc003ff) != 0xf9400210 || c[i + 2] != 0xd61f0200) {
-			continue;
-		}
-		const int64_t pages = (int64_t)((uint64_t)((c[i] >> 5 & 0x7ffff) << 2 | (c[i] >> 29 & 3)) << 43) >> 31;
-		uint64_t *slot = (uint64_t *)(((uintptr_t)(c + i) & ~0xfffull) + pages + (c[i + 1] >> 10 & 0xfff) * 8);
-		void *to = *slot == (uintptr_t)real_sub ? (void *)rotate_sub : *slot == (uintptr_t)real_all ? (void *)rotate_all : NULL;
-		if (to != NULL) {
-			*(point(slot, to) ? &done : &failed) += 1;
-		}
-	}
-	fprintf(stderr, "sweet-camfix: %u of CMCapture's pointers changed, %u not\n", done, failed);
 }
 
 static void (*real_prepare)(id, SEL), (*parent_prepare)(id, SEL);
@@ -391,7 +347,5 @@ __attribute__((constructor)) static void
 sweet_camfix(void)
 {
 	filters(NULL);
-	real_sub = VTPixelRotationSessionRotateSubImage;
-	real_all = VTPixelRotationSessionRotateImage;
-	_dyld_register_func_for_add_image(loaded);
+	fprintf(stderr, "sweet-camfix: turning and scaling: %d\n", hook((const void *)VTPixelRotationSessionRotateSubImage, (const void *)rotate_sub));
 }
