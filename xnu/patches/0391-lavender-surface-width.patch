@@ -1,0 +1,16 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0391: surfaces up to 65535 wide
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -76,7 +76,8 @@
+ 
+ #define SWEET_SURFACE_RESULT_SIZE       0xa68
+ #define SWEET_SURFACE_MAX_ID            4096
+-#define SWEET_SURFACE_MAX_DIM           16384
++/* 0391: the camera service makes one of 21072 x 8 ('yuvs'), and ends when it does not get it */
++#define SWEET_SURFACE_MAX_DIM           65535
+ #define SWEET_SURFACE_MAX_ALLOC         (256u << 20)
+ #define SWEET_SURFACE_MAX_PROPS         (64u << 10)
+ #define SWEET_SURFACE_ROW_ALIGN         64
