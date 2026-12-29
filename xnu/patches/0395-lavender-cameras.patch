@@ -17,7 +17,7 @@ diff --git a/iokit/Kernel/arm/SweetCamIn.cpp b/iokit/Kernel/arm/SweetCamIn.cpp
 + * channel 0's, "configs-N" and "exposure-N" those of channel N.
 + */
 +#define CAMIN_MAX_CHANNELS 6
-+static struct camin_channel {
++static struct camin_one {
 +	uint32_t sensor, configs, config[CAMIN_MAX_CONFIGS][4], exposure[4];
 +} camin_channel[CAMIN_MAX_CHANNELS];
  
@@ -39,7 +39,7 @@ diff --git a/iokit/Kernel/arm/SweetCamIn.cpp b/iokit/Kernel/arm/SweetCamIn.cpp
 +		}
 +	}
 +	for (uint32_t i = 0; i < camin_channels && i < CAMIN_MAX_CHANNELS; i++) {
-+		camin_channel *c = &camin_channel[i];
++		struct camin_one *c = &camin_channel[i];
 +		char name[24];
 +		snprintf(name, sizeof(name), i ? "configs-%u" : "configs", i);
 +		d = OSDynamicCast(OSData, e->getProperty(name));
@@ -59,7 +59,7 @@ diff --git a/iokit/Kernel/arm/SweetCamIn.cpp b/iokit/Kernel/arm/SweetCamIn.cpp
 -camin_answer_config(uint8_t *buf, uint32_t i)
 -{
 -	const uint32_t *c = camin_config[i];
-+camin_answer_config(uint8_t *buf, const camin_channel *ch, uint32_t i)
++camin_answer_config(uint8_t *buf, const struct camin_one *ch, uint32_t i)
 +{
 +	const uint32_t *c = ch->config[i];
  	uint8_t *p = buf + 0x10;
@@ -88,7 +88,7 @@ diff --git a/iokit/Kernel/arm/SweetCamIn.cpp b/iokit/Kernel/arm/SweetCamIn.cpp
 -			*(uint32_t *)(buf + 0x60) = camin_configs ? camin_configs : 1;
 -		}
 -		IOLog("SWEET CAM: ISP op 0x10d channel %u -> sensor %#x, %u configs\n", a0, camin_sensor, camin_configs);
-+			const camin_channel *c = a0 < CAMIN_MAX_CHANNELS ? &camin_channel[a0] : NULL;
++			const struct camin_one *c = a0 < CAMIN_MAX_CHANNELS ? &camin_channel[a0] : NULL;
 +			*(uint32_t *)(buf + 0x20) = c != NULL ? c->sensor : 0;
 +			*(uint32_t *)(buf + 0x60) = c == NULL || c->sensor == 0 ? 0 : c->configs ? c->configs : 1;
 +		}
