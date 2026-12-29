@@ -96,6 +96,7 @@ struct sg_cmdbuf {
 	uint32_t instances;              /* with ext: 0 is 1 */
 	uint64_t idx;                    /* with ext: the first index's address (0: no indices), */
 	uint32_t idxmax, idx32;          /* how many the buffer holds from there, and 32-bit instead of 16-bit ones */
+	uint64_t bad[8];                 /* the first impossible draw since sg_commit: the target's width, height, pitch, offset, its buffer's size; count, stride, ext */
 };
 
 /*

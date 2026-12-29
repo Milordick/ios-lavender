@@ -144,6 +144,18 @@ def torch_node():
     ])
 
 
+def backlight_node():
+    """Kernel 0383: the panel's luminance in nits (16.16; names as on the iPhone), its LEDs' current in mA, limits of automatic brightness (lux, nits)."""
+    f = lambda x: u32(int(x * 65536))
+    return node('backlight', [
+        ('AAPL,phandle', u32(0x424c4b00)),
+        ('LmaxProduct', f(500)), ('LmidProduct', f(140)), ('LminProduct', f(2)),
+        ('current-max', f(20)), ('current-mid', f(5.6)), ('current-limit', f(20)), ('nits-per-ma', f(25)),
+        ('aab-constraint-emax', u32(5000)), ('aab-constraint-lmax', u32(500)),
+        ('backlight-marketing-table', u32(*[int((2 + 498 * (i / 100) ** 1.85) * 65536) for i in range(101)])),  # nits per slider step, through the three above
+    ])
+
+
 def usb_start_node():
     """USB without fastboot (kernel 0372): what the driver's cold start does, in triples {what, physical address, value}: 1 write,
     2 set bits, 3 clear bits, 4 wait for set, 5 wait for clear, 6 microseconds. The values are what fastboot leaves (boot498)."""
@@ -414,7 +426,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), torch_node(), usb_start_node(), gpu_speed_node(), bluetooth_node()] if lavender else [] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), torch_node(), backlight_node(), usb_start_node(), gpu_speed_node(), bluetooth_node()] if lavender else [] if qemu else [ufs]))
 
 
 if __name__ == '__main__':

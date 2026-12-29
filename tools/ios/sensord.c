@@ -4,13 +4,14 @@
  * are, on which pins, their calibration) from a server on this side: the phone's own file, copied to /private/var/sweet-sns.reg.
  * Only when it has that does the sensor manager appear.
  * iOS gets them as input services of the kernel (0378) with the usages of Apple's own (page 0xff00: 3 accelerometer, 9 gyroscope,
- * 10 compass, 4 ambient light), over the same socket: CoreMotion and CoreBrightness look for these. A sensor only runs while
+ * 10 compass, 4 ambient light; and page 0x20, 138: which way up, worked out here, 0379), over the same socket: CoreMotion and CoreBrightness look for these. A sensor only runs while
  * somebody in iOS has asked for its reports.
  * Log: sensors and states. "sweet-sensord show": values too, and /private/var/sweet-sensor-test ("x y z" in g, then lux) replaces
  * what the sensors say, for tests without anybody turning the phone.
  */
 #include <pthread.h>
 #include <errno.h>
+#include <math.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -65,6 +66,7 @@ static unsigned nsensors;
 static bool testing;                                    /* the test file's values */
 static double test[4];
 
+#define ORIENTATION 138                                 /* of page 0x20: 1 portrait, 2 upside down, 3 and 4 landscape, 5 face up, 6 face down */
 static struct service {
 	const char *type, *product;
 	uint8_t kind, report;                           /* the sensor's data type; added to its number: which report this is */
@@ -75,6 +77,7 @@ static struct service {
 	{ "GYRO", "Gyroscope", 0, 0, 9, 0, 0 },
 	{ "MAG", "Compass", 0, 0, 10, 0, 0 },
 	{ "PROX_LIGHT", "Ambient light", 1, 0x80, 4, 0, 0 },
+	{ "ACCEL", "Device orientation", 0, 0x80, ORIENTATION, 0, 0 },
 };
 #define NSERVICES (sizeof(services) / sizeof(services[0]))
 
@@ -239,6 +242,9 @@ run(struct service *v)
 		return;
 	}
 	uint32_t hz = v->us == 0 ? 0 : (1000000 + v->us / 2) / v->us;
+	if (v->usage == ORIENTATION && hz != 0) {
+		hz = 10;                                /* iOS says only that it wants it: "every 1 us" */
+	}
 	hz = v->us != 0 && hz == 0 ? 1 : hz > s->rate ? s->rate : hz > 100 ? 100 : hz;
 	if (hz == v->hz) {
 		return;
@@ -258,6 +264,35 @@ run(struct service *v)
 }
 
 /*
+ * Which way up the phone is, from what pulls it in g: a change counts when it is clear and has lasted for three reports.
+ * Returns 0 when there is nothing new.
+ */
+static int up, up_next, up_times;
+
+static int
+orientation(double x, double y, double z)
+{
+	double n = sqrt(x * x + y * y + z * z), flat = up >= 5 ? 0.85 : 0.92;
+	int o = 0;
+	if (n < 0.75 || n > 1.25) {
+		return 0;                               /* it is being moved */
+	}
+	if (fabs(z) > flat * n) {
+		o = z < 0 ? 5 : 6;
+	} else if (fabs(y) > 1.3 * fabs(x)) {
+		o = y < 0 ? 1 : 2;
+	} else if (fabs(x) > 1.3 * fabs(y)) {
+		o = x < 0 ? 3 : 4;
+	}
+	up_times = o == up_next ? up_times + 1 : 1;
+	up_next = o;
+	if (o == 0 || o == up || up_times < 3) {
+		return 0;
+	}
+	return up = o;
+}
+
+/*
  * The sensors' axes are north-east-down for a phone lying on its back (x to its top, y to its right, z into the table), in m/s2 of
  * what holds it, rad/s, gauss. iOS: x to the right, y to the top, z out of the screen; g of what pulls it, degrees/s, microtesla.
  */
@@ -271,6 +306,16 @@ give(struct service *v, const int32_t *q)
 		return;
 	}
 	switch (v->usage) {
+	case ORIENTATION:
+		w[0] = testing ? orientation(test[0], test[1], test[2]) : orientation(-y / 9.80665, -x / 9.80665, z / 9.80665);
+		w[1] = w[2] = 0;
+		if (w[0] != 0) {
+			(void)tell(K_VALUES, v->usage, 0, w, sizeof(w));
+			if (show) {
+				say("%s: %d", v->product, w[0]);
+			}
+		}
+		return;
 	case 3:
 		o[0] = testing ? test[0] : -y / 9.80665;
 		o[1] = testing ? test[1] : -x / 9.80665;
@@ -288,6 +333,12 @@ give(struct service *v, const int32_t *q)
 		break;
 	case 4:
 		o[0] = (testing ? test[3] : x < 0 ? 0 : x) / 65536;     /* a whole number, not 16.16 */
+		static int lux = -1000;                         /* the last one in the log: a new one when it is twice or half that */
+		const int now = (int)(o[0] * 65536);
+		if (now > 2 * lux + 5 || 2 * now + 5 < lux) {
+			say("%s: %d lux", v->product, now);
+			lux = now;
+		}
 		break;
 	}
 	for (int i = 0; i < 3; i++) {
@@ -426,6 +477,9 @@ receive(void *arg)
 						say("%s: iOS wants it every %u us", services[i].product, h[2]);
 					}
 					services[i].us = h[2];
+					if (h[1] == ORIENTATION) {
+						up = up_next = up_times = 0;    /* whoever asks wants to hear it */
+					}
 					run(&services[i]);
 				}
 			}

@@ -19,7 +19,7 @@ This is a port of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) (Red
 | Storage | SD host driver for the microSD slot (SDCC2, 50 MHz high speed, ADMA2, read/write); the iOS root is a journaled HFS+ partition on the card |
 | GUI | Lock screen, home screen, Settings, Safari, Photos, Maps and other apps, drawn by the GPU |
 | Input | Touch and the power/volume keys |
-| Brightness | The Control Center slider sets the LCD backlight (PM660L WLED), and the backlight turns off with the display. No auto-brightness yet (the light sensor is behind the ADSP) |
+| Brightness | The Control Center slider sets the LCD backlight (PM660L WLED), and the backlight turns off with the display. Auto-brightness works (newer than v0.1.0). |
 | Battery | Real level, voltage, current, temperature and charging state from the PM660 fuel gauge. A computer's USB port gives 500 mA, and iOS can use more than that |
 | USB | Device mode with a CDC-NCM network function (works with Windows' built-in driver, Linux and macOS): ping, a live kernel log over UDP and remote reboot commands. On request it appears as an iPhone instead: a computer can pair with it and copy files (AFC); it cannot be activated, and backups fail so far |
 | Watchdog | A Silver core reboots the phone into recovery if the kernel panics or hangs |
@@ -30,9 +30,10 @@ This is a port of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) (Red
 | GPS | Works through the phone's modem, with directions in Maps. With Wi-Fi on, Apple's Wi-Fi location service can win with a wrong place |
 | Haptics | Untested: the vibration motor on the test phone is broken, so haptics cannot be checked on this unit for now |
 | Wi-Fi | WCN3990 driven from the kernel, set up from iOS's own Settings: networks are listed, WPA2 networks can be joined and are joined again after a restart; it uses the phone's own MAC address. Not yet: WPA3-only networks |
-| Bluetooth | Partly: on, off and searching work; pairing and sound are not tried yet (newer than v0.1.0) |
+| Bluetooth | Partly: on, off, searching and pairing work; sound is not tried yet (newer than v0.1.0) |
 | Flashlight | Control Center (with its brightness levels) and the lock screen button (newer than v0.1.0) |
-| Not yet | Camera, motion and light sensors, fingerprint reader |
+| Auto-rotate | Landscape in both directions; motion and light sensors through the ADSP (newer than v0.1.0) |
+| Not yet | Camera, proximity sensor in calls, fingerprint reader |
 | Will not work | Siri's server side and the online content of Podcasts, Weather and Stocks: their servers want proof of a genuine Apple device, which this port does not fake |
 
 `NOTES.md` is the full engineering log: every boot, every patch, what was observed and what is still a guess.

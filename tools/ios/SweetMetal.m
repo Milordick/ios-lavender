@@ -800,6 +800,8 @@ struct sweet_vattr { uint32_t format, offset, buffer; };
 	volatile uint32_t pending;      /* committed ones that will write_back() to the surface: until then the copy is newer */
 	uint32_t loaded;                /* the surface was read once (its seed starts at 0: not a sign of that) */
 	SweetMetalTexture *parent;      /* a view: its pixels are the parent's */
+	SweetMetalTexture *flat;        /* a turned texture of a surface: the surface as it lies in memory (see turn_out) */
+	uint32_t turn;                  /* the descriptor's rotation, quarters: 1 or 3; else 0 */
 }
 @end
 
@@ -841,14 +843,22 @@ surf_unref(uint32_t h)
  * picture into one and showed another, older one (boot 407: App Library).
  */
 static SweetMetalTexture *copies[128];
+static volatile int turned;     /* how many of them are turned ones */
 
+/* a row of level L in bytes: 64 at least (a thin, tall texture has levels where the shift leaves nothing) */
+static uint32_t
+level_pitch(uint32_t pitch, uint32_t l)
+{
+	uint32_t p = ((pitch >> l) + 63) & ~63u;
+	return p ? p : 64;
+}
 /* where level L of a texture of these sizes starts, in bytes (swcomp.h swc_texture.levels) */
 static uint64_t
 level_at(uint32_t pitch, uint32_t height, uint32_t l)
 {
 	uint64_t at = 0;
 	for (uint32_t i = 0; i < l; i++) {
-		at += (uint64_t)(((pitch >> i) + 63) & ~63u) * (height >> i ? height >> i : 1);
+		at += (uint64_t)level_pitch(pitch, i) * (height >> i ? height >> i : 1);
 	}
 	return at;
 }
@@ -857,15 +867,17 @@ extern BOOL objc_msgSend_try(id, SEL) __asm("_objc_msgSend");
 @implementation SweetMetalTexture
 - (void)dealloc
 {
-	if (from) {
+	if (from || turn) {
 		os_unfair_lock_lock(&surf_lock);
 		for (int i = 0; i < 128; i++) {
 			if (copies[i] == self) {
 				copies[i] = 0;
+				turned -= turn != 0;
 			}
 		}
 		os_unfair_lock_unlock(&surf_lock);
 	}
+	[flat release];
 	if (parent) {
 		[parent release];
 	} else if (shared) {
@@ -899,7 +911,7 @@ extern BOOL objc_msgSend_try(id, SEL) __asm("_objc_msgSend");
 		v->base += (uint32_t)level_at(pitch, height, l);
 		v->width = width >> l ? width >> l : 1;
 		v->height = height >> l ? height >> l : 1;
-		v->pitch = ((pitch >> l) + 63) & ~63u;
+		v->pitch = level_pitch(pitch, l);
 		v->levels = (uint32_t)(lv.length < nl - l ? lv.length : nl - l);
 	}
 	if (v && type != 7) {
@@ -1115,6 +1127,68 @@ copy_note(SweetMetalTexture *t, const char *what, uint32_t seed)
 }
 /* a copy and its surface: one goes to the other at a time */
 static os_unfair_lock copy_lock;
+
+/*
+ * Turned textures. For a screen in landscape CoreAnimation draws a 2436x1125 frame into the 1125x2436 surface: the texture's descriptor
+ * has a -rotation, and Apple's GPU turns every pixel on its way. This GPU cannot, so such a texture has memory of its own, and a draw
+ * takes it to the surface when the command buffer is done, or from the surface before it is first read.
+ */
+static struct sg_target target_of(SweetMetalTexture *t);
+static void
+turn_draw(SweetMetalCommandBuffer *cb, SweetMetalTexture *s, SweetMetalTexture *d, int which)
+{
+	struct sg_target f = { 0 };
+	sg_target_format(s->format, &f);
+	sg_rendered(&cb->cb);
+	sg_use(&cb->cb, &s->b, SG_READ | SG_UNCHANGED);
+	struct sg_tex t = { &s->b, s->base, s->width, s->height, s->pitch, f.bgra, 0, f.fmt, f.srgb };
+	struct sg_target g = target_of(d);
+	cb->cb.blend = 0;
+	sg_texture(&cb->cb, &t);
+	sg_draw(&cb->cb, &g, &kvs2, &kfstex, 0, 0, &fullscreen, which ? 1280 : 1152, 32, 0, 4, SG_TRISTRIP | SG_TEXTURE);
+	sg_rendered(&cb->cb);
+}
+/* the surface's pixels into its turned texture, if it has none or somebody else has written the surface since */
+static void
+turn_in(SweetMetalCommandBuffer *cb, id o)
+{
+	SweetMetalTexture *t = (SweetMetalTexture *)o;
+	if (!turned || !t || object_getClass(o) != (Class)[SweetMetalTexture class]) {
+		return;
+	}
+	t = t->parent ? t->parent : t;
+	if (!t->turn || t->written) {
+		return;
+	}
+	uint32_t seed = IOSurfaceGetSeed(t->surface);
+	if (t->loaded && t->seed == seed) {
+		return;
+	}
+	keep(cb, (id)t);
+	keep(cb, (id)t->flat);
+	turn_draw(cb, t->flat, t, t->turn == 1);
+	t->written = 0;
+	t->loaded = 1;
+	t->seed = seed;
+}
+/* at commit: what was drawn into turned textures, onto their surfaces */
+static void
+turn_out(SweetMetalCommandBuffer *cb)
+{
+	for (unsigned i = 0; turned && i < cb->nkept; i++) {
+		SweetMetalTexture *t = (SweetMetalTexture *)cb->kept[i];
+		if (object_getClass((id)t) != (Class)[SweetMetalTexture class]) {
+			continue;
+		}
+		t = t->parent ? t->parent : t;
+		if (t->turn && t->written) {
+			turn_draw(cb, t, t->flat, t->turn != 1);
+			t->written = 0;
+			t->loaded = 1;
+			keep(cb, (id)t->flat);
+		}
+	}
+}
 
 /* at commit: which copies this command buffer draws into */
 static void
@@ -1363,9 +1437,18 @@ make(Class c)
 	uint64_t now = sg_now_ns();
 	sg_use_first(&cb, &upload, used);
 	if (lenient && cb.err == SG_ERR_ARGS) {
-		say("SweetMetal: a draw with impossible values left out of the frame");
+		static int told;
+		if (told++ < 20) {
+			char t[260];
+			snprintf(t, sizeof(t), "SweetMetal: a draw with impossible values left out of the frame: target %llux%llu pitch %llu at %llu of %llu, "
+			    "%llu vertices of %llu bytes, compiled %llu", (unsigned long long)cb.bad[0], (unsigned long long)cb.bad[1], (unsigned long long)cb.bad[2],
+			    (unsigned long long)cb.bad[3], (unsigned long long)cb.bad[4], (unsigned long long)cb.bad[5], (unsigned long long)cb.bad[6],
+			    (unsigned long long)cb.bad[7]);
+			say(t);
+		}
 		cb.err = 0;
 	}
+	turn_out(self);
 	note_written(self);
 	int r = ok ? sg_commit(&cb) : -1;
 	refused = ok && r && !cb.err;   /* by the kernel, not by the encoder: only that speaks against the GPU (boot 391) */
@@ -1757,7 +1840,17 @@ how_of(SweetMetalTexture *t)
 static void
 wrote(SweetMetalTexture *t)
 {
-	(t->parent ? t->parent : t)->written = 1;
+	t = t->parent ? t->parent : t;
+	t->written = 1;
+	if (turned && t->surface && !t->turn) {         /* its turned textures are older now */
+		os_unfair_lock_lock(&surf_lock);
+		for (int i = 0; i < 128; i++) {
+			if (copies[i] && copies[i]->turn && copies[i]->flat != t && IOSurfaceGetID(copies[i]->surface) == IOSurfaceGetID(t->surface)) {
+				copies[i]->loaded = 0;
+			}
+		}
+		os_unfair_lock_unlock(&surf_lock);
+	}
 }
 
 static struct sg_target
@@ -1973,11 +2066,11 @@ ours(id t)
 		for (uint32_t l = 1; l < x->levels; l++) {
 			struct sg_target g = target_of(x);
 			struct sg_tex s = { &x->b, x->base + level_at(x->pitch, x->height, l - 1), x->width >> (l - 1) ? x->width >> (l - 1) : 1,
-				x->height >> (l - 1) ? x->height >> (l - 1) : 1, ((x->pitch >> (l - 1)) + 63) & ~63u, f.bgra, 1, fmt, f.srgb };
+				x->height >> (l - 1) ? x->height >> (l - 1) : 1, level_pitch(x->pitch, l - 1), f.bgra, 1, fmt, f.srgb };
 			g.offset = x->base + level_at(x->pitch, x->height, l);
 			g.width = x->width >> l ? x->width >> l : 1;
 			g.height = x->height >> l ? x->height >> l : 1;
-			g.pitch = ((x->pitch >> l) + 63) & ~63u;
+			g.pitch = level_pitch(x->pitch, l);
 			g.fmt = fmt;
 			owner->cb.blend = 0;
 			sg_texture(&owner->cb, &s);
@@ -2083,7 +2176,7 @@ ours(id t)
 		cb->ok = window ? 0 : lenient;
 		return (id)0;
 	}
-	if (window && tex->width == 1125 && tex->height == 2436 && !cb->frame) {
+	if (window && ((tex->width == 1125 && tex->height == 2436) || (tex->width == 2436 && tex->height == 1125)) && !cb->frame) {
 		cb->frame = ++frames;
 		trace_asked(cb->frame);
 		cb->shown = tracing(cb->frame) ? tex : 0;
@@ -2094,6 +2187,9 @@ ours(id t)
 		    tex->format, (unsigned long long)tex->b.gpu + tex->base, tex->pitch,
 		    (unsigned long long)MSG(uint64_t)(a0, sel_registerName("loadAction")));
 		say(t);
+	}
+	if (load == 1) {
+		turn_in(cb, (id)tex);
 	}
 	SweetMetalRenderEncoder *e = class_createInstance([SweetMetalRenderEncoder class], 0);
 	e->owner = [cb retain];
@@ -2195,6 +2291,11 @@ ours(id t)
 - (void)popDebugGroup { }
 - (void)setViewport:(MTLViewport)v
 {
+	if (owner->shown || trace_left > 0) {
+		char t[160];
+		snprintf(t, sizeof(t), "SweetMetal: viewport %d,%d %dx%d on %ux%u", (int)v.x, (int)v.y, (int)v.w, (int)v.h, target->width, target->height);
+		say(t);
+	}
 	ras.x = (float)v.x;
 	ras.y = (float)v.y;
 	ras.w = (float)v.w;
@@ -2205,6 +2306,11 @@ ours(id t)
 - (void)setScissorRect:(MTLScissorRect)r
 {
 	uint64_t w = target->width, h = target->height;
+	if (owner->shown || trace_left > 0) {
+		char t[160];
+		snprintf(t, sizeof(t), "SweetMetal: scissor %d,%d %dx%d on %ux%u", (int)r.x, (int)r.y, (int)r.w, (int)r.h, target->width, target->height);
+		say(t);
+	}
 	uint64_t x1 = r.x + r.w < w ? r.x + r.w : w, y1 = r.y + r.h < h ? r.y + r.h : h;
 	ras.sx = (uint32_t)r.x;
 	ras.sy = (uint32_t)r.y;
@@ -2253,14 +2359,21 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 		slots[i] = o;
 	}
 }
-- (void)setFragmentTexture:(id)t atIndex:(uint64_t)i { keep(owner, t); bind_slot(ftexs, SWC_TEXS, t, i); }
-- (void)setVertexTexture:(id)t atIndex:(uint64_t)i { keep(owner, t); bind_slot(vtexs, SWC_TEXS, t, i); }
+- (void)turned:(id)t
+{
+	const uint32_t before = owner->cb.draws;
+	turn_in(owner, t);
+	warm = owner->cb.draws == before ? warm : 0;    /* a draw of another kind came between */
+}
+- (void)setFragmentTexture:(id)t atIndex:(uint64_t)i { keep(owner, t); [self turned:t]; bind_slot(ftexs, SWC_TEXS, t, i); }
+- (void)setVertexTexture:(id)t atIndex:(uint64_t)i { keep(owner, t); [self turned:t]; bind_slot(vtexs, SWC_TEXS, t, i); }
 - (void)setFragmentSamplerState:(id)s atIndex:(uint64_t)i { keep(owner, s); bind_slot(fsamps, SWC_SAMPS, s, i); }
 - (void)setVertexSamplerState:(id)s atIndex:(uint64_t)i { keep(owner, s); bind_slot(vsamps, SWC_SAMPS, s, i); }
 - (void)setFragmentTextures:(const id *)t withRange:(NSRange)r
 {
 	for (uint64_t i = 0; i < r.length; i++) {
 		keep(owner, t[i]);
+		[self turned:t[i]];
 		bind_slot(ftexs, SWC_TEXS, t[i], r.location + i);
 	}
 }
@@ -2268,6 +2381,7 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 {
 	for (uint64_t i = 0; i < r.length; i++) {
 		keep(owner, t[i]);
+		[self turned:t[i]];
 		bind_slot(vtexs, SWC_TEXS, t[i], r.location + i);
 	}
 }
@@ -2471,6 +2585,18 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 			}
 		}
 		say(t);
+		for (int i = 0; i < 31; i++) {
+			if (!vbuf[i] || !vbuf[i]->cpu || vbuf[i] == pb || vb_[i].size < 64) {
+				continue;
+			}
+			float m[16];
+			memcpy(m, (const char *)vbuf[i]->cpu + voff[i], 64);
+			q = snprintf(t, sizeof(t), "SweetMetal:   vertex buffer %d:", i);
+			for (int j = 0; j < 16; j++) {
+				q += snprintf(t + q, sizeof(t) - q, " %d", (int)(m[j] * 10000));
+			}
+			say(t);
+		}
 	}
 	sg_use(cb, &p->vcode, SG_READ | p->clean);
 	sg_use(cb, &p->fcode, SG_READ | p->clean);
@@ -2705,6 +2831,16 @@ coreimage_without_gl(void)
 			q[4] = i & 1 ? 0x3f800000 : 0;
 			q[5] = i & 2 ? 0 : 0x3f800000;
 			q[6] = q[7] = 0;
+			/* 1152 and 1280: a quarter turn each way (turn_draw) */
+			for (int k = 1; k < 3; k++) {
+				volatile uint32_t *o = q + k * 32;
+				const int px = i & 1, py = !(i & 2);
+				for (int j = 0; j < 8; j++) {
+					o[j] = q[j];
+				}
+				o[4] = (k == 1 ? py : !py) ? 0x3f800000 : 0;
+				o[5] = (k == 1 ? !px : px) ? 0x3f800000 : 0;
+			}
 		}
 	}
 	snprintf(t, sizeof(t), "SweetMetal: a device for accelerator port %u (%s), chip %#llx", port,
@@ -2888,7 +3024,76 @@ stencil_face(id s, uint32_t *mask)
  * GPU sees physical addresses); one-plane formats; rows a multiple of 32
  * bytes (64 to draw into: RB_MRT_PITCH counts 64-byte units).
  */
+/* a turned texture (see turn_out) over x, the surface as it is; x itself if that cannot be. X's reference goes to the result */
+- (id)turned:(SweetMetalTexture *)x descriptor:(id)d
+{
+	const uint64_t rot = MSG(uint64_t)(d, sel_registerName("rotation")), w = MSG(uint64_t)(d, sel_registerName("width")),
+	    h = MSG(uint64_t)(d, sel_registerName("height"));
+	struct sg_target f = { 0 };
+	char m[160];
+	if (!(rot & 1) || rot > 3 || w != x->height || h != x->width || !sg_target_format(x->format, &f) || (x->pitch & 63)) {
+		if (rot || w != x->width || h != x->height) {
+			snprintf(m, sizeof(m), "SweetMetal: surface %u of %ux%u as a texture of %llux%llu, rotation %llu: not served", IOSurfaceGetID(x->surface),
+			    x->width, x->height, (unsigned long long)w, (unsigned long long)h, (unsigned long long)rot);
+			say(m);
+		}
+		return (id)x;
+	}
+	SweetMetalTexture *first = 0;
+	os_unfair_lock_lock(&surf_lock);
+	for (int i = 0; i < 128 && !first; i++) {
+		SweetMetalTexture *c = copies[i];
+		if (c && c->turn == rot && IOSurfaceGetID(c->surface) == IOSurfaceGetID(x->surface) && c->cpp == x->cpp &&
+		    objc_msgSend_try((id)c, sel_registerName("_tryRetain"))) {
+			first = c;
+		}
+	}
+	os_unfair_lock_unlock(&surf_lock);
+	if (first) {
+		id v = [first newTextureViewWithPixelFormat:x->format];
+		[first release];
+		[x release];
+		return v;
+	}
+	SweetMetalTexture *t = make([SweetMetalTexture class]);
+	t->pitch = ((uint32_t)w * x->cpp + 63) & ~63u;
+	if (sg_buffer_new(&dev, &t->b, (uint64_t)t->pitch * h) != 0) {
+		say("SweetMetal: no memory for a turned texture");
+		[t release];
+		return (id)x;
+	}
+	t->width = (uint32_t)w;
+	t->height = (uint32_t)h;
+	t->format = x->format;
+	t->cpp = x->cpp;
+	t->type = 2;
+	t->surface = [(id)x->surface retain];
+	int at = -1;
+	os_unfair_lock_lock(&surf_lock);
+	for (int i = 0; i < 128 && at < 0; i++) {
+		at = copies[i] ? -1 : i;
+	}
+	if (at >= 0) {
+		copies[at] = t;
+		t->turn = (uint32_t)rot;
+		t->flat = x;
+		turned++;
+	}
+	os_unfair_lock_unlock(&surf_lock);
+	if (at < 0) {
+		[t release];
+		return (id)x;
+	}
+	snprintf(m, sizeof(m), "SweetMetal: a turned texture: %ux%u over surface %u, rotation %u", t->width, t->height, IOSurfaceGetID(t->surface), t->turn);
+	say(m);
+	return (id)t;
+}
 - (id)newTextureWithDescriptor:(id)d iosurface:(void *)surface plane:(uint64_t)plane
+{
+	SweetMetalTexture *x = (SweetMetalTexture *)[self flatTextureWithDescriptor:d iosurface:surface plane:plane];
+	return x && d && surface && !plane ? [self turned:x descriptor:d] : (id)x;
+}
+- (id)flatTextureWithDescriptor:(id)d iosurface:(void *)surface plane:(uint64_t)plane
 {
 	SweetMetalTexture *x = [self sweetTextureWithDescriptor:d surfaceID:surface ? IOSurfaceGetID(surface) : 0 plane:plane];
 	int far = 0;
@@ -2920,7 +3125,7 @@ stencil_face(id s, uint32_t *mask)
 		os_unfair_lock_lock(&surf_lock);
 		for (int i = 0; i < 128 && !first; i++) {
 			SweetMetalTexture *c = copies[i];
-			if (c && IOSurfaceGetID(c->surface) == IOSurfaceGetID(surface) && c->cpp == x->cpp && c->width == x->width && c->height == x->height &&
+			if (c && !c->turn && IOSurfaceGetID(c->surface) == IOSurfaceGetID(surface) && c->cpp == x->cpp && c->width == x->width && c->height == x->height &&
 			    objc_msgSend_try((id)c, sel_registerName("_tryRetain"))) {     /* NO: it is going away */
 				first = c;
 			}

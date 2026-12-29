@@ -580,6 +580,10 @@ sg_draw(struct sg_cmdbuf *cb, const struct sg_target *t, const struct sg_kernel 
 	    t->offset + (uint64_t)t->pitch * t->height > t->buf->size || (!cb->ext && vboffset + (uint64_t)stride * (first + count) > vb->size)) {
 		if (!full && cb->err == 0) {
 			cb->err = SG_ERR_ARGS;
+			const uint64_t v[8] = { t->width, t->height, t->pitch, t->offset, t->buf->size, count, stride, cb->ext != 0 };
+			for (int i = 0; i < 8; i++) {
+				cb->bad[i] = v[i];
+			}
 		}
 		cb->ext = 0;            /* not for the next draw */
 		cb->next = 0;
