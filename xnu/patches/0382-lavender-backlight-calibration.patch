@@ -45,7 +45,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +		{ "current-max", "current-for-max-backlight" }, { "current-mid", "current-for-mid-backlight" },
 +		{ "current-limit", "hardware-max-current-limit" }, { "nits-per-ma", "milliAmps2NitsScaleFactor" },
 +	};
-+	IORegistryEntry *e = IORegistryEntry::fromPath("/backlight", gIODTPlane);
++	IORegistryEntry *e = IORegistryEntry::fromPath("IODeviceTree:/backlight");
 +	OSDictionary *d = OSDictionary::withCapacity(10);
 +	if (e == NULL || d == NULL) {
 +		IOLog("SWEET FB: no /backlight in the device tree: no luminance for automatic brightness\n");
