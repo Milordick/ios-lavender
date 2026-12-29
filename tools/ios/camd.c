@@ -437,11 +437,29 @@ take(const uint8_t *b)
 		    p->fmt >> 24, p->fmt >> 16 & 255, p->fmt >> 8 & 255, p->fmt & 255, p->planes, IOSurfaceGetAllocSize(s),
 		    v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12]);
 	}
+	if (p->given <= 20) {
+		say("  buffer %u for pool %x: surface %u, words %x %x %x %x %x %x %x %x %x", p->given, p->id, v[4], v[5], v[6], v[7], v[8], v[9],
+		    v[10], v[11], v[12], v[13]);
+	}
 	if (p->n < FREE) {
 		p->free[p->n++] = s;
 	} else {
 		CFRelease(s);
 	}
+}
+
+/* iOS stopped the camera: it gives all buffers again at the next start; an old one is unknown to it and its picture lost */
+static void
+forget(void)
+{
+	pthread_mutex_lock(&lock);
+	for (uint32_t i = 0; i < npools; i++) {
+		while (pools[i].n != 0) {
+			CFRelease(pools[i].free[--pools[i].n]);
+		}
+		pools[i].given = 0;
+	}
+	pthread_mutex_unlock(&lock);
 }
 
 /* ---- raw picture -> 420f ---- */
@@ -578,15 +596,24 @@ expose(const struct mode *m)
 static uint8_t *memory;
 static uint32_t memory_pa, memory_size;
 
+/*
+ * Pools (the numbers iOS gets from tools/mkcamera.py's answers): 0 a picture's data, 1 preview, 2 photo, 8 a photo's data. A photo
+ * goes back alone with data of pool 8: iOS drops it with data of pool 0.
+ */
+#define PHOTO(p) ((p)->id == 2 || (p)->id == 8)
 static void
-finished(uint32_t number, uint64_t when, const struct mode *m)
+finished(uint32_t number, uint64_t when, const struct mode *m, bool photo)
 {
 	struct { uint32_t result, n; uint64_t v[16]; } a = { 0, 2, { 0 } };
 	IOSurfaceRef got[14];
 	uint32_t n = 0;
 	pthread_mutex_lock(&lock);
-	for (uint32_t i = 0; i < npools && n < 14; i++) {
-		if (pools[i].n != 0) {                  /* data and preview all the time; a photo's buffer comes when one is taken */
+	uint32_t ready = 0;
+	for (uint32_t i = 0; i < npools; i++) {
+		ready += PHOTO(&pools[i]) && pools[i].n != 0;
+	}
+	for (uint32_t i = 0; i < npools && n < 14 && (!photo || ready == 2); i++) {
+		if (pools[i].n != 0 && PHOTO(&pools[i]) == photo) {
 			got[n++] = pools[i].free[0];
 			memmove(pools[i].free, pools[i].free + 1, --pools[i].n * sizeof(got[0]));
 		}
@@ -608,7 +635,9 @@ finished(uint32_t number, uint64_t when, const struct mode *m)
 		}
 	}
 	const kern_return_t e = n ? IOConnectCallStructMethod(cam, 2, &a, 8 + 8 * a.n, NULL, NULL) : 0;
-	if (number < 5 || number % 300 == 0) {
+	if (photo && n != 0) {
+		say("photo: picture %u, %u buffers handed back, %x", number, n, e);
+	} else if (!photo && (number < 5 || number % 300 == 0)) {
 		say("picture %u: %u buffers handed back, %x; mean R %u G %u B %u", number, n, e, means[0] / 16, means[1] / 16, means[2] / 16);
 	}
 	for (uint32_t i = 0; i < n; i++) {
@@ -666,7 +695,8 @@ run(const struct mode *m)
 		develop(memory + done * size, m->w, m->h, stride);
 		colours(m->w / 2 * (m->h / 2));
 		const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-		finished(number, out[1], m);
+		finished(number, out[1], m, false);
+		finished(number, out[1], m, true);
 		if (number % 3 == 2) {
 			expose(m);
 		}
@@ -778,6 +808,7 @@ main(void)
 				}
 			} else if (a == 0x3b) {
 				order(0);
+				forget();
 			}
 		} else if (kind == 2) {
 			uint32_t k;

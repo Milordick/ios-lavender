@@ -7,6 +7,10 @@
  *
  * The node for the small pictures of the filters wants a Metal filter object and uses it unchecked. This service has no Metal
  * device (with one, its portrait and depth parts abort: they know Apple's GPUs only), so the node's preparation is left out.
+ *
+ * The microphone's node fills gaps between packets with silence. It takes the gap as an unsigned number of clock ticks: a packet
+ * a little early makes 2^64 less a few, which becomes negative nanoseconds with an iPhone's clock (125/3) and is ignored, but
+ * 1.5e18 ns with a clock of 19.2 MHz (625/12): gigabytes of zeros were written. Its own switch turns the filling off.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -19,6 +23,9 @@
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <objc/runtime.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <objc/message.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -251,11 +258,104 @@ prepare(id self, SEL s)
 	real_prepare(self, s);
 }
 
-/* the class is there when CMCapture is; asked again until then */
+static void (*mic_prepare)(id, SEL);
+static ptrdiff_t no_filling;
+
+static void
+microphone(id self, SEL s)
+{
+	((uint8_t *)(void *)self)[no_filling] = 1;
+	mic_prepare(self, s);
+}
+
+#define ASK(o, name) ((o) != NULL ? ((id (*)(id, SEL))objc_msgSend)((o), sel_registerName(name)) : NULL)
+
+/*
+ * A photo's noise reduction (BWGNRNode, GNR.videoprocessor) is a Metal program: without a device it takes the picture and never
+ * gives one back. The picture goes on as it came.
+ */
+static void
+unfiltered(id self, SEL s, CMSampleBufferRef b, id input)
+{
+	(void)s; (void)input;
+	const id out = ASK(self, "output");
+	if (out != NULL && b != NULL) {
+		((void (*)(id, SEL, CMSampleBufferRef))objc_msgSend)(out, sel_registerName("emitSampleBuffer:"), b);
+	}
+}
+
+/* with "1" in /private/var/sweet-camfix-trace on the card: a photo's way through CMCapture's nodes, errors and dropped pictures */
+static void (*emit_sample)(id, SEL, CMSampleBufferRef), (*emit_error)(id, SEL, id), (*emit_dropped)(id, SEL, id);
+
+static void
+step(id out, const char *what, CMSampleBufferRef b)
+{
+	const id to = ASK(ASK(ASK(out, "consumer"), "input"), "node"), from = ASK(out, "node");
+	const CVImageBufferRef i = b != NULL ? CMSampleBufferGetImageBuffer(b) : NULL;
+	fprintf(stderr, "sweet-camfix: %s %s -> %s, %zux%zu\n", what, from != NULL ? object_getClassName(from) : "?",
+	    to != NULL ? object_getClassName(to) : "nobody", i != NULL ? CVPixelBufferGetWidth(i) : 0, i != NULL ? CVPixelBufferGetHeight(i) : 0);
+}
+
+static void
+traced_sample(id self, SEL s, CMSampleBufferRef b)
+{
+	if (b != NULL && CMGetAttachment(b, CFSTR("BWStillImageCaptureSettings"), NULL) != NULL) {
+		step(self, "photo", b);
+	}
+	emit_sample(self, s, b);
+}
+
+static void
+traced_error(id self, SEL s, id e)
+{
+	step(self, "ERROR", NULL);
+	CFShow((CFTypeRef)e);
+	emit_error(self, s, e);
+}
+
+static void
+traced_dropped(id self, SEL s, id d)
+{
+	static uint32_t n;
+	if (n++ < 40 || n % 100 == 0) {
+		step(self, "dropped", NULL);
+	}
+	emit_dropped(self, s, d);
+}
+
+static void
+trace(void)
+{
+	const Class c = objc_getClass("BWNodeOutput");
+	char on = 0;
+	const int f = open("/private/var/sweet-camfix-trace", O_RDONLY);
+	if (f >= 0) {
+		(void)read(f, &on, 1);
+		close(f);
+	}
+	if (c == NULL || on != '1') {
+		return;
+	}
+	const struct { const char *name; IMP new; void *old; } t[] = {
+		{ "emitSampleBuffer:", (IMP)traced_sample, &emit_sample }, { "emitNodeError:", (IMP)traced_error, &emit_error },
+		{ "emitDroppedSample:", (IMP)traced_dropped, &emit_dropped },
+	};
+	for (uint32_t i = 0; i < 3; i++) {
+		const Method m = class_getInstanceMethod(c, sel_registerName(t[i].name));
+		if (m != NULL) {
+			*(IMP *)t[i].old = method_getImplementation(m);
+			method_setImplementation(m, t[i].new);
+		}
+	}
+	fprintf(stderr, "sweet-camfix: photos are traced\n");
+}
+
+/* the classes are there when CMCapture is; asked again until then */
 static void
 filters(void *times)
 {
 	const SEL s = sel_registerName("prepareForCurrentConfigurationToBecomeLive");
+	const Class mic = objc_getClass("BWAudioSourceNode");
 	const Class c = objc_getClass("BWMultiFilterThumbnailNode");
 	if (c == NULL) {
 		if ((uintptr_t)times < 60) {
@@ -264,6 +364,19 @@ filters(void *times)
 		}
 		return;
 	}
+	trace();
+	const Class gnr = objc_getClass("BWGNRNode");
+	const Method reduce = gnr != NULL ? class_getInstanceMethod(gnr, sel_registerName("renderSampleBuffer:forInput:")) : NULL;
+	if (reduce != NULL) {
+		class_replaceMethod(gnr, sel_registerName("renderSampleBuffer:forInput:"), (IMP)unfiltered, method_getTypeEncoding(reduce));
+	}
+	const Ivar gap = mic != NULL ? class_getInstanceVariable(mic, "_silenceFramesFillingDisabled") : NULL;
+	if (gap != NULL) {
+		no_filling = ivar_getOffset(gap);
+		mic_prepare = (void (*)(id, SEL))class_getMethodImplementation(mic, s);
+		class_replaceMethod(mic, s, (IMP)microphone, "v16@0:8");
+	}
+	fprintf(stderr, "sweet-camfix: the microphone's node: %s\n", gap != NULL ? "no silence for gaps" : "not as expected");
 	const Method m = class_getInstanceMethod(c, s);
 	filter = class_getInstanceVariable(c, "_filter");
 	parent_prepare = (void (*)(id, SEL))class_getMethodImplementation(class_getSuperclass(c), s);

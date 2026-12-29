@@ -21,4 +21,4 @@ clang -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -Wall -Wextra -fuse-ld=ll
     -install_name /private/var/sweet-bluefix.dylib -o "$1/bluefix.dylib" "$D/bluefix.c"
 # in mediaserverd: turning and scaling the camera's pictures
 clang -target arm64-apple-ios16.0 -isysroot "$SDK" -O3 -Wall -Wextra -fuse-ld=lld -Wl,-adhoc_codesign -dynamiclib \
-    -install_name /private/var/sweet-camfix.dylib -o "$1/camfix.dylib" "$D/camfix.c" -lobjc -framework CoreFoundation -framework CoreVideo -framework VideoToolbox
+    -install_name /private/var/sweet-camfix.dylib -o "$1/camfix.dylib" "$D/camfix.c" -lobjc -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox

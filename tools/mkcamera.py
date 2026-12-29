@@ -26,9 +26,10 @@ def main():
          'clock %x %x %d' % s['mclk'],
          'pins %d %d %d %x' % (s['reset'], s['high'][0], s['high'][-1], s['vdig']),
          'expose %x %x %x %x %d %s' % (lines or 0, gain, one, most, spare, order)]
-    # iOS's plug-in: channel information (0x10d): crop and output widths go in steps of 2
+    # iOS's plug-in: channel information (0x10d): crop and output widths go in steps of 2; pool number of a photo's data
     # each configuration (0x106): numbers of the buffer pools of preview, photo and second output; the pictures' data has 0
-    for op, off, data in ((0x10d, 0xf0, struct.pack('<2I', 2, 2)), (0x106, 0x20, struct.pack('<I', 1)),
+    # (a number used twice: iOS does not make the second pool)
+    for op, off, data in ((0x10d, 0xf0, struct.pack('<2I', 2, 2)), (0x10d, 0xb4, struct.pack('<I', 8)), (0x106, 0x20, struct.pack('<I', 1)),
                           (0x106, 0x64, struct.pack('<I', 2)), (0x106, 0x6c, struct.pack('<I', 3))):
         t.append('answer %x %x %s' % (op, off, data.hex()))
     t += ['i %x %x %d' % tuple(r[:3]) for r in j['init']]
