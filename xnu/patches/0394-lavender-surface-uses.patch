@@ -1,0 +1,125 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0394: surfaces in use are counted (a pool gave them out again while shown)
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -84,6 +84,7 @@
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
+ #define SWEET_SURFACE_STATE_ACCEL       0x8     /* u16 accelerator id, u16 sub id */
++#define SWEET_SURFACE_STATE_USES        0x18    /* u32 for each of 2 categories: programs that use it (IOSurfaceIsInUse: either not 0) */
+ #define SWEET_SURFACE_STATE_VSEED       0x20    /* u32 values seed */
+ #define SWEET_SURFACE_STATE_YCBCR       0x24    /* u32 */
+ #define SWEET_SURFACE_STATE_VSIZE       0x28    /* u32 room the values need when fetched, 0: none */
+@@ -673,12 +674,30 @@
+ 	uint32_t      count;
+ 	bool          detached;     /* trap 4 seen: the framework is releasing this view */
+ 	bool          released;     /* released: only its state page stays mapped (fZombies) */
+-
+-	bool init() APPLE_KEXT_OVERRIDE { detached = false; released = false; return OSObject::init(); }
++	int32_t       uses[2];      /* 0394: this program's; under fLock */
++
++	bool init() APPLE_KEXT_OVERRIDE { detached = false; released = false; uses[0] = uses[1] = 0; return OSObject::init(); }
++	void use(uint32_t category, int32_t by);
+ 	void free() APPLE_KEXT_OVERRIDE;
+ };
+ 
+ OSDefineMetaClassAndStructors(SweetSurfaceRef, OSObject);
++
++/*
++ * 0394: IOSurfaceIncrementUseCount and -Decrement-. The framework counts in the program and calls here at the first use and after the
++ * last (two threads may arrive the other way round: signed). What programs share is how many of them use the surface: a pool gives a
++ * surface out again when that is 0. Photos made all tiles of an enlarged photo in one surface, for it was never in use.
++ */
++void
++SweetSurfaceRef::use(uint32_t category, int32_t by)
++{
++	const bool was = uses[category] > 0;
++	uses[category] += by;
++	const bool is = uses[category] > 0;
++	if (was != is && surface != NULL && surface->state != NULL) {
++		OSAddAtomic(is ? 1 : -1, (volatile SInt32 *)((uint8_t *)surface->state->getBytesNoCopy() + SWEET_SURFACE_STATE_USES + 4 * category));
++	}
++}
+ 
+ void
+ SweetSurfaceRef::free()
+@@ -686,6 +705,8 @@
+ 	OSSafeReleaseNULL(data);
+ 	OSSafeReleaseNULL(state);
+ 	if (surface != NULL) {
++		use(0, -uses[0]);
++		use(1, -uses[1]);
+ 		if (!released) {
+ 			sweet_surface_put(surface);
+ 		}
+@@ -747,7 +768,9 @@
+ 	    void *reference) APPLE_KEXT_OVERRIDE;
+ 	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
+ 
+-	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
++	IOReturn useCount(uint32_t id, uint64_t category, int32_t by);
++	IOReturn trapUse(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapUnuse(void *id, void *category, void *, void *, void *, void *);
+ 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+ 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
+@@ -1703,10 +1726,33 @@
+ }
+ 
+ IOReturn
+-IOSurfaceRootUserClient::trapUseCount(__unused void *id, __unused void *category,
+-    void *, void *, void *, void *)
+-{
+-	return kIOReturnSuccess;
++IOSurfaceRootUserClient::useCount(uint32_t id, uint64_t category, int32_t by)
++{
++	if (category > 1) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(fLock);
++	SweetSurfaceRef *ref = findRef(id, NULL);
++	if (ref == NULL) {
++		ref = findRef(id, NULL, true);
++	}
++	if (ref != NULL) {
++		ref->use((uint32_t)category, by);
++	}
++	IOLockUnlock(fLock);
++	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapUse(void *id, void *category, void *, void *, void *, void *)
++{
++	return useCount((uint32_t)(uintptr_t)id, (uintptr_t)category, 1);
++}
++
++IOReturn
++IOSurfaceRootUserClient::trapUnuse(void *id, void *category, void *, void *, void *, void *)
++{
++	return useCount((uint32_t)(uintptr_t)id, (uintptr_t)category, -1);
+ }
+ 
+ static IOReturn
+@@ -1813,6 +1859,8 @@
+ 		 * and closing apps used up the memory; SpringBoard then ran from the
+ 		 * card and the home swipe took a minute.
+ 		 */
++		ref->use(0, -ref->uses[0]);
++		ref->use(1, -ref->uses[1]);
+ 		ref->surface->release();
+ 		ref->surface = NULL;
+ 		ref->detached = false;
+@@ -1828,8 +1876,8 @@
+ }
+ 
+ static IOExternalTrap sweet_surface_traps[] = {
+-	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+-	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
++	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUse },
++	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnuse },
+ 	[kSweetSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
+ 	[kSweetSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+ 	/*
