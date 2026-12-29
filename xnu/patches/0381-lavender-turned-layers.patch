@@ -1,0 +1,132 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0381: turned layers on the screen (landscape)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2938,6 +2938,12 @@
+ 		mdp_probe(out, n);
+ 		return;
+ 	}
++	if (strncmp(c, "gpu turn ", 9) == 0 && c[9] >= '0' && c[9] <= '9' && c[10] == ' ' && c[11] >= '0' && c[11] <= '7') {
++		extern uint8_t sweet_fb_turn[16];       /* 0381: SweetFramebuffer.cpp */
++		sweet_fb_turn[c[9] - '0'] = (uint8_t)(c[11] - '0');
++		snprintf(out, n, "turn %c is now %c", c[9], c[11]);
++		return;
++	}
+ 	if (strncmp(c, "gpu flip ", 9) == 0) {
+ 		flip_cmd(c + 9, out, n);
+ 		return;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -239,6 +239,7 @@
+ 	void          flipFrom(const uint8_t *src, uint32_t srcStride);
+ 	uint8_t      *backBuffer(void) { return (uint8_t *)fFlip[fFlipIdx ^ 1]->getBytesNoCopy(); }
+ 	void          flipBack(void);
++	void          turnLayer(uint8_t *dst, SweetSurface *s, uintptr_t src, const int32_t *a, const int32_t *b, uint32_t op);
+ 	IOBufferMemoryDescriptor *fCons;    /* console shadow frame (cached, contiguous) */
+ 	uint64_t      fConsPhys;
+ 	const uint8_t *fLastVA;       /* last directly scanned frame (panel window) */
+@@ -1171,7 +1172,7 @@
+ 			n++;
+ 		}
+ 	}
+-	if (n != 1) {
++	if (n != 1 || (get32(rec, 0x114 + 4 * layer) & 0xf) != 0) {     /* 0381: the GPU's copy does not turn */
+ 		return false;
+ 	}
+ 	SweetSurface *s = sweet_surface_copy(get32(rec, 0x54 + 4 * layer));
+@@ -1256,9 +1257,78 @@
+ 	}
+ }
+ 
++/*
++ * 0381: a layer that has to be turned: a landscape frame is 2436x1125, and the swap says how it goes onto the upright screen (record
++ * + 0x114, a word a layer). Apple's display controller does that by itself; neither ours nor the GPU's plain copy can. A: the part of
++ * the surface, B: where it goes in the frame (x, y, w, h). OP: 1 mirror the surface's x, 2 its y, 4 its x runs down the screen.
++ * In small squares, as every row of the screen is a column of the surface.
++ */
++extern "C" uint8_t sweet_fb_turn[16];
++uint8_t sweet_fb_turn[16] = { 0, 1, 2, 3, 4, 5, 6, 7 };  /* the record's value to OP; "gpu turn V OP" */
++
++void
++AppleCLCD::turnLayer(uint8_t *dst, SweetSurface *s, uintptr_t src, const int32_t *a, const int32_t *b, uint32_t op)
++{
++	const uint32_t W = fWidth < SWEET_FIT_MAX ? fWidth : SWEET_FIT_MAX, N = 16;
++	const int32_t aw = a[2], ah = a[3], bw = b[2], bh = b[3];
++	if (aw <= 0 || ah <= 0 || bw <= 0 || bh <= 0 || a[0] < 0 || a[1] < 0 || a[0] + aw > (int32_t)s->width ||
++	    a[1] + ah > (int32_t)s->height || (uint64_t)s->offset + (uint64_t)s->height * s->bytesPerRow > s->memory->getLength()) {
++		return;
++	}
++	const uint8_t *base = (const uint8_t *)(src + s->offset + (uint64_t)a[1] * s->bytesPerRow + (uint64_t)a[0] * 4);
++	for (uint32_t y0 = 0; y0 < fHeight; y0 += N) {
++		for (uint32_t x0 = 0; x0 < W; x0 += N) {
++			for (uint32_t py = y0; py < y0 + N && py < fHeight; py++) {
++				int32_t v = (int32_t)((uint64_t)py * fLogicalH / fHeight) - b[1];
++				if (v < 0 || v >= bh) {
++					continue;
++				}
++				uint32_t *out = (uint32_t *)(dst + (uint64_t)py * fRowBytes);
++				for (uint32_t px = x0; px < x0 + N && px < W; px++) {
++					int32_t u = fFitX[px] - b[0];
++					if (u < 0 || u >= bw) {
++						continue;
++					}
++					int32_t x = (op & 4) ? v : u, y = (op & 4) ? u : v;
++					if (x >= aw || y >= ah) {
++						continue;
++					}
++					x = (op & 1) ? aw - 1 - x : x;
++					y = (op & 2) ? ah - 1 - y : y;
++					out[px] = *(const uint32_t *)(base + (uint64_t)y * s->bytesPerRow + (uint64_t)x * 4);
++				}
++			}
++		}
++	}
++}
++
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
++	/* 0381: what the layers look like, whenever that changes */
++	static uint32_t shape_was, shapes;
++	uint32_t shape = 0;
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		if ((get32(rec, 0x104) & (1u << i)) && get32(rec, 0x54 + 4 * i) != 0) {
++			shape = shape * 31 + get32(rec, 0x114 + 4 * i) + 1;
++			for (uint32_t k = 0; k < 8; k++) {
++				shape = shape * 31 + get32(rec, (k < 4 ? 0x64 : 0xc4 - 16) + 16 * i + 4 * k);
++			}
++		}
++	}
++	if (shape != shape_was && shapes < 60) {
++		shape_was = shape;
++		shapes++;
++		for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++			const uint8_t *a = rec + 0x64 + 16 * i, *b = rec + 0xc4 + 16 * i;
++			if ((get32(rec, 0x104) & (1u << i)) && get32(rec, 0x54 + 4 * i) != 0) {
++				IOLog("SWEET FB: layer %u: turn %u, from %d,%d %dx%d to %d,%d %dx%d\n", i, get32(rec, 0x114 + 4 * i),
++				    (int)get32(a, 0), (int)get32(a, 4), (int)get32(a, 8), (int)get32(a, 12), (int)get32(b, 0),
++				    (int)get32(b, 4), (int)get32(b, 8), (int)get32(b, 12));
++			}
++		}
++	}
++
+ 	uint32_t mask = get32(rec, 0x104);
+ 	static int console_only = -1;
+ 
+@@ -1374,6 +1444,13 @@
+ 		}
+ 		if (dx < 0 || dy < 0) {
+ 			dx = dy = 0;
++		}
++		uint32_t turn = sweet_fb_turn[get32(rec, 0x114 + 4 * layer) & 0xf];
++		if (turn != 0 && sweet_fb_fit && src != 0 && bpe == 4 && s->elementWidth == 1 && s->elementHeight == 1 && s->memory != NULL) {
++			const int32_t from[4] = { sx, sy, (int32_t)get32(a, 8), (int32_t)get32(a, 12) }, to[4] = { dx, dy, w, h };
++			turnLayer(dst, s, src, from, to, turn);
++			s->release();
++			continue;
+ 		}
+ 		if (sweet_fb_fit && src != 0 && bpe == 4 && w > 0 && h > 0 && s->elementWidth == 1 &&
+ 		    s->elementHeight == 1 && s->memory != NULL) {
