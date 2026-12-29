@@ -2220,6 +2220,7 @@ mm_test(struct sg_device *d)
 extern int proc_listallpids(void *, int);
 extern int proc_name(int, void *, uint32_t);
 extern int kill(int, int);
+extern int reboot(int);
 extern int strcmp(const char *, const char *);
 static void
 restart_window_server(struct sg_device *d, int how)
@@ -2875,6 +2876,14 @@ main(int argc, char **argv)
 	if (gotext[0] == 'b' && (gotext[1] == 'b' || gotext[1] == 'k' || gotext[1] == 's')) {
 		(void)sg_open(&d);
 		restart_window_server(&d, gotext[1]);
+		return 0;
+	}
+	if (gotext[0] == 'r' && gotext[1] == 's' && gotext[2] == 't') {       /* kernel 0387: an orderly restart */
+		(void)sg_open(&d);
+		sg_log(&d, "mtldev: restart");
+		int e = reboot(0);
+		snprintf(t, sizeof(t), "mtldev: reboot() came back: %d", e);
+		sg_log(&d, t);
 		return 0;
 	}
 	if (gotext[0] == 'a' && gotext[1] == 'u' && gotext[2] == 'd') {

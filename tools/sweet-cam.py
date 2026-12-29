@@ -312,6 +312,8 @@ def picture(c, sensor=None, out=None, mode=None):
                     if not a.startswith('ok'):
                         raise RuntimeError(name + ': ' + a)
                     time.sleep(0.01)
+            for p in os.environ.get('REGS', '').split():                # e.g. REGS="3501=c8 3502=0 3508=7"
+                c.iw(d['bus'], J['addr'], [tuple(int(v, 16) for v in p.split('='))], dl)
             c.iw(d['bus'], J['addr'], [(0x100, 0x100 if dl == 2 else 1)], dl)
         else:
             c.w(0xca300a8, 0xa06437)
