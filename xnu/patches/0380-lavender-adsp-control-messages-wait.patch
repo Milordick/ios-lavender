@@ -1,0 +1,93 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0380: control messages to the ADSP wait for room
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2397,6 +2397,8 @@
+ 	struct { uint32_t svc, inst, port; } known[48];
+ } qu;
+ static void qu_tick(void);
++static void qr_waiting(void);
++static bool qu_intent(void);
+ static void qu_give(const uint32_t *head, const uint8_t *d, uint32_t len);
+ static void qu_service(bool there, const uint32_t *w);
+ static void dg_tick(unsigned t);
+@@ -2974,6 +2976,7 @@
+ 		vc_tick();
+ 		jack_tick();
+ 		dg_tick(t);
++		qr_waiting();
+ 		qu_tick();
+ 		while (gl_desc != NULL && !stop) {
+ 			uint32_t avail = gl_rx_avail();
+@@ -3232,6 +3235,10 @@
+ }
+ 
+ /* QRTR v1 control packet to the ADSP node: header + {cmd, w4[4]} */
++static struct { uint32_t cmd, w[4]; bool with; } qr_wait[32];     /* 0380; only the link's thread */
++static uint32_t qr_wait_n, qr_waited;
++static bool qr_wait_now;
++
+ static void
+ qr_ctrl(uint32_t cmd, const uint32_t *w4)
+ {
+@@ -3239,8 +3246,24 @@
+ 	unsigned i;
+ 	for (i = 0; i < qr_ri_n && (qr_ri[i].used || qr_ri[i].size < 52); i++) {
+ 	}
+-	if (i == qr_ri_n) {
+-		printf("SWEET QRTR: no free ADSP intent for ctrl %u\n", cmd);
++	/*
++	 * 0380: no room at the ADSP right now: kept, and sent in their order by qr_waiting(). It was dropped, and the ADSP waits for
++	 * ever for a RESUME_TX that does not come: one start in seven was without sensors.
++	 */
++	if (i == qr_ri_n || (qr_wait_n != 0 && !qr_wait_now)) {
++		if (qr_wait_n == sizeof(qr_wait) / sizeof(qr_wait[0])) {
++			printf("SWEET QRTR: no free ADSP intent for ctrl %u, and too many wait\n", cmd);
++			return;
++		}
++		qr_wait[qr_wait_n].cmd = cmd;
++		qr_wait[qr_wait_n].with = w4 != NULL;
++		if (w4) {
++			memcpy(qr_wait[qr_wait_n].w, w4, 16);
++		}
++		qr_wait_n++;
++		if (qr_waited++ < 10) {
++			printf("SWEET QRTR: ctrl %u waits for a free ADSP intent\n", cmd);
++		}
+ 		return;
+ 	}
+ 	bzero(m, sizeof(m));
+@@ -3263,6 +3286,22 @@
+ 	qr_ri[i].used = true;
+ 	if (gl_write(m, 16 + 52) == 0) {
+ 		printf("SWEET QRTR: tx ctrl %u (intent %u)\n", cmd, qr_ri[i].id);
++	}
++}
++
++/* in the link's thread, every round, before anything else is sent */
++static void
++qr_waiting(void)
++{
++	while (qr_wait_n != 0 && qu_intent()) {
++		uint32_t cmd = qr_wait[0].cmd, w[4];
++		bool with = qr_wait[0].with;
++		memcpy(w, qr_wait[0].w, 16);
++		qr_wait_n--;
++		memmove(&qr_wait[0], &qr_wait[1], qr_wait_n * sizeof(qr_wait[0]));
++		qr_wait_now = true;
++		qr_ctrl(cmd, with ? w : NULL);
++		qr_wait_now = false;
+ 	}
+ }
+ 
+@@ -7049,7 +7088,7 @@
+ 			qu_give(h, NULL, 0);
+ 		}
+ 	}
+-	while (qu.n != 0) {
++	while (qu.n != 0 && qr_wait_n == 0) {
+ 		static uint8_t d[QU_MAX];
+ 		uint32_t len, h[4];
+ 		lck_mtx_lock(qu.mtx);
