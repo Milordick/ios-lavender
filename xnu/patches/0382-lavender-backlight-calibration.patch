@@ -1,0 +1,121 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0382: the panel luminance for automatic brightness, from the device tree
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -162,7 +162,9 @@
+ #define SWEET_FB_SWAP_REC_SIZE          0x46c
+ #define SWEET_FB_LAYERS                 4
+ #define SWEET_FB_FADE_STEPS             30      /* ~0.5 s at 60 Hz */
+-#define SWEET_FB_MAX_NITS               500     /* IOMFBBrightnessLevel at panel DBV 0x7ff */
++/* IOMFBBrightnessLevel at panel DBV 0x7ff; 0382: the device tree's /backlight "LmaxProduct" (16.16) */
++static uint32_t sweet_fb_max_nits = 500;
++#define SWEET_FB_MAX_NITS               sweet_fb_max_nits
+ #define SWEET_FB_NOTIFY_TYPES           8
+ #define SWEET_FB_NOTIFY_VSYNC           5
+ #define SWEET_FB_VSYNC_US               16667
+@@ -299,6 +301,7 @@
+ 	AppleCLCD *fFB;
+ 	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+ 	void publishParams(uint32_t nits);
++	void publishCalibration(void);
+ };
+ 
+ static OSDictionary *
+@@ -329,6 +332,78 @@
+ 	OSSafeReleaseNULL(b);
+ 	OSSafeReleaseNULL(m);
+ 	OSSafeReleaseNULL(p);
++}
++
++/*
++ * 0382: CoreBrightness takes the panel's luminance from "backlight-calibration-parameters" (16.16) of a service with
++ * "new-backlight-architecture"; without them its largest value is 1.0 nit and automatic brightness ends in the dark. The numbers are the
++ * device tree's /backlight, named as on the iPhone; the node's other properties (aab-constraint-...) are searched for on this service.
++ */
++void
++AppleARMBacklight::publishCalibration(void)
++{
++	static const struct { const char *node, *product, *panel; } l[3] = {
++		{ "LmaxProduct", "lMaxProduct", "lMaxPanel" }, { "LmidProduct", "lMidProduct", "lMidPanel" },
++		{ "LminProduct", "lMinProduct", "lMinPanel" },
++	};
++	static const char *const c[4][2] = {
++		{ "current-max", "current-for-max-backlight" }, { "current-mid", "current-for-mid-backlight" },
++		{ "current-limit", "hardware-max-current-limit" }, { "nits-per-ma", "milliAmps2NitsScaleFactor" },
++	};
++	IORegistryEntry *e = IORegistryEntry::fromPath("IODeviceTree:/backlight");
++	OSDictionary *d = OSDictionary::withCapacity(10);
++	if (e == NULL || d == NULL) {
++		IOLog("SWEET FB: no /backlight in the device tree: no luminance for automatic brightness\n");
++		OSSafeReleaseNULL(e);
++		OSSafeReleaseNULL(d);
++		return;
++	}
++	uint32_t found = 0, v = 0;
++	auto word = [&](const char *name) -> bool {
++		OSData *o = OSDynamicCast(OSData, e->getProperty(name));
++		if (o == NULL || o->getLength() != sizeof(v)) {
++			return false;
++		}
++		memcpy(&v, o->getBytesNoCopy(), sizeof(v));
++		found++;
++		return true;
++	};
++	auto put = [&](const char *key) {
++		OSNumber *n = OSNumber::withNumber((unsigned long long)v, 32);
++		if (n != NULL) {
++			d->setObject(key, n);
++			n->release();
++		}
++	};
++	for (unsigned i = 0; i < 3; i++) {
++		if (word(l[i].node)) {
++			put(l[i].product);
++			put(l[i].panel);
++			if (i == 0 && (v >> 16) != 0) {
++				sweet_fb_max_nits = v >> 16;
++			}
++		}
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		if (word(c[i][0])) {
++			put(c[i][1]);
++		}
++	}
++	static const char *const k[] = { "aab-constraint-emax", "aab-constraint-lmax", "aab-constraint-e2", "aab-constraint-l2",
++		"aab-constraint-l0b", "aab-cap-e", "aab-cap-l", "default-curve-version" };
++	for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
++		OSObject *o = e->getProperty(k[i]);
++		if (o != NULL) {
++			setProperty(k[i], o);
++		}
++	}
++	if (found == 7) {
++		setProperty("backlight-calibration-parameters", d);
++		setProperty("new-backlight-architecture", kOSBooleanTrue);
++	}
++	IOLog("SWEET FB: the panel's luminance: %u of 7 values, at most %u nits\n", found, sweet_fb_max_nits);
++	d->release();
++	e->release();
+ }
+ 
+ OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+@@ -469,6 +544,7 @@
+ 		AppleARMBacklight *bl = blOn ? OSTypeAlloc(AppleARMBacklight) : NULL;
+ 		if (bl != NULL && bl->init()) {
+ 			bl->fFB = this;
++			bl->publishCalibration();
+ 			bl->setProperty("backlight-control", true);
+ 			bl->setProperty("brightness-nits", (unsigned long long)200, 32);
+ 			bl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
+@@ -1014,7 +1090,7 @@
+ 		OSDictionary *m = OSDictionary::withCapacity(1);
+ 		/* same 16.16 nits scale as IOMFBBrightnessLevel */
+ 		uint64_t v = n->unsigned64BitValue();
+-		if (v < 0x10000) {
++		if (v <= SWEET_FB_MAX_NITS) {   /* 0382: 32767 is half a nit, not 32767 of them */
+ 			v <<= 16;               /* plain nits */
+ 		}
+ 		OSNumber *nn = OSNumber::withNumber(v, 64);

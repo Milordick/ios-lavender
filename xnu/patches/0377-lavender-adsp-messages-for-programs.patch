@@ -1,0 +1,301 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0377: the ADSP's message services for a program (the sensors)
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -29,6 +29,7 @@
+ #include <sys/fcntl.h>
+ #include <sys/kpi_mbuf.h>
+ #include <sys/kpi_socket.h>
++#include <sys/kern_control.h>
+ #include <sys/sockio.h>
+ #include <net/if.h>
+ #include <net/if_types.h>
+@@ -2368,6 +2369,33 @@
+ static struct { uint16_t first, last; } dg_ssid[96];
+ static unsigned dg_ssid_n;
+ static void dg_rx(uint32_t port, uint32_t src_port, const uint8_t *q, uint32_t len, uint32_t left);
++/*
++ * 0377: the ADSP's message services for a program (root), over the kernel control socket "com.sweet.qrtr" (datagrams). What the
++ * services mean is the program's business: the sensors behind the ADSP want a server of ours first (their registry), then are one.
++ * Each datagram begins with four words {kind, x, y, z}:
++ *   to the kernel:   1 = message for the ADSP's port x, the bytes follow; 4 = announce a server of the program: service x, instance y
++ *   to the program:  1 = message from the ADSP's port x, the bytes follow; 4 = the ADSP has service x, instance y at port z (all known
++ *                    ones when the program connects, then each new one); 5 = that service is gone
++ * The program is one port of ours. When it goes away, so do its servers.
++ */
++#define QU_CTL          "com.sweet.qrtr"
++#define QU_PORT         0x4200u
++#define QU_MAX          (16u + 512u)
++#define QU_N            16u
++static struct {
++	kern_ctl_ref ctl;
++	lck_grp_t *grp;
++	lck_mtx_t *mtx;
++	uint32_t unit, was, tell;               /* the program; servers of one that is gone; known services still to tell it */
++	uint32_t r, w, n;                       /* what the program sent, for the link's thread */
++	struct { uint32_t len; uint8_t d[QU_MAX]; } q[QU_N];
++	struct { uint32_t svc, inst; } mine[4];
++	uint32_t nmine, nknown, lost;
++	struct { uint32_t svc, inst, port; } known[48];
++} qu;
++static void qu_tick(void);
++static void qu_give(const uint32_t *head, const uint8_t *d, uint32_t len);
++static void qu_service(bool there, const uint32_t *w);
+ static void dg_tick(unsigned t);
+ static void pdr_register(const char *path);
+ static void ssctl_event(const char *ss, uint32_t ev);
+@@ -2943,6 +2971,7 @@
+ 		vc_tick();
+ 		jack_tick();
+ 		dg_tick(t);
++		qu_tick();
+ 		while (gl_desc != NULL && !stop) {
+ 			uint32_t avail = gl_rx_avail();
+ 			if (avail < 8 || avail > gl_rx_len) {
+@@ -2971,10 +3000,10 @@
+ static bool
+ qr_data_from(uint32_t src_port, uint32_t dst_port, const void *pl, uint32_t len)
+ {
+-	uint32_t m[4 + 8 + 32];
++	uint32_t m[4 + 8 + 128];
+ 	unsigned i;
+ 	uint32_t al = (len + 3) & ~3u;
+-	if (al > 128) {
++	if (al > 512) {
+ 		return false;
+ 	}
+ 	for (i = 0; i < qr_ri_n && (qr_ri[i].used || qr_ri[i].size < 32 + al); i++) {
+@@ -3273,6 +3302,11 @@
+ 		}
+ 		printf("SWEET QRTR: rx NEW_SERVER service %u (0x%x) instance 0x%x node %u port %u\n", w[1], w[1], w[2], w[3],
+ 		    w[4]);
++		qu_service(true, w);
++		break;
++	case 5:                 /* DEL_SERVER */
++		printf("SWEET QRTR: rx DEL_SERVER service %u (0x%x) instance 0x%x port %u\n", w[1], w[1], w[2], w[4]);
++		qu_service(false, w);
+ 		break;
+ 	case 10: {              /* NEW_LOOKUP: answer end of list */
+ 		static const uint32_t z[4] = { 0, 0, 0, 0 };
+@@ -3285,7 +3319,11 @@
+ 		const uint8_t *q = d + 32;
+ 		uint32_t ql = MIN(h[5], len - 32);
+ 		bool dg = h[7] == DG_PORT + 64 || h[7] == DG_PORT + 66 || h[7] == DG_PORT + 68;
+-		if (dg) {
++		if (h[7] == QU_PORT) {
++			uint32_t who[4] = { 1, h[3], 0, 0 };
++			qu_give(who, q, ql);
++			dg = true;                      /* not for the code below */
++		} else if (dg) {
+ 			dg_rx(h[7], h[3], q, h[5], len - 32);
+ 		} else printf("SWEET QRTR: rx DATA %u bytes node %u port 0x%x -> node %u port 0x%x confirm %u\n", h[5], h[2], h[3],
+ 		    h[6], h[7], h[4]);
+@@ -6932,6 +6970,198 @@
+ 	return true;
+ }
+ 
++/* ---- 0377: the program's side of the ADSP's messages ---- */
++static void
++qu_give(const uint32_t *head, const uint8_t *d, uint32_t len)
++{
++	static uint8_t b[QU_MAX];               /* only the link's thread comes here */
++	uint32_t unit = qu.unit;
++	if (unit == 0 || len > sizeof(b) - 16) {
++		return;
++	}
++	memcpy(b, head, 16);
++	memcpy(b + 16, d, len);
++	if (ctl_enqueuedata(qu.ctl, unit, b, 16 + len, CTL_DATA_EOR) != 0 && qu.lost++ < 10) {
++		printf("SWEET QRTR: the program does not read, a message of %u bytes is lost\n", len);
++	}
++}
++
++/* w: {command, service, instance, node, port} */
++static void
++qu_service(bool there, const uint32_t *w)
++{
++	uint32_t i;
++	if (w[1] == 0) {
++		return;
++	}
++	for (i = 0; i < qu.nknown && (qu.known[i].svc != w[1] || qu.known[i].inst != w[2]); i++) {
++	}
++	if (i == qu.nknown) {
++		if (!there || i == sizeof(qu.known) / sizeof(qu.known[0])) {
++			return;
++		}
++		qu.nknown++;
++	}
++	qu.known[i].svc = w[1];
++	qu.known[i].inst = w[2];
++	qu.known[i].port = there ? w[4] : 0;
++	if (qu.unit != 0 && qu.tell > i) {      /* else its turn comes in qu_tick() */
++		uint32_t h[4] = { there ? 4 : 5, w[1], w[2], w[4] };
++		qu_give(h, NULL, 0);
++	}
++}
++
++static bool
++qu_intent(void)
++{
++	for (unsigned i = 0; i < qr_ri_n; i++) {
++		if (!qr_ri[i].used && qr_ri[i].size >= 52) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* in the link's thread, every round */
++static void
++qu_tick(void)
++{
++	if (qu.ctl == NULL || !qr_hello_rx || !qr_hello_tx || qr_node == ~0u) {
++		return;
++	}
++	if (qu.was != 0 && qu.was != qu.unit) {         /* its servers go before the next program's come */
++		while (qu.nmine != 0 && qu_intent()) {
++			uint32_t w[4] = { qu.mine[qu.nmine - 1].svc, qu.mine[qu.nmine - 1].inst, 1, QU_PORT };
++			qr_ctrl(5, w);
++			qu.nmine--;
++		}
++		if (qu.nmine != 0) {
++			return;
++		}
++		qu.was = 0;
++	}
++	while (qu.unit != 0 && qu.tell < qu.nknown) {
++		uint32_t i = qu.tell++, h[4] = { 4, qu.known[i].svc, qu.known[i].inst, qu.known[i].port };
++		if (h[3] != 0) {
++			qu_give(h, NULL, 0);
++		}
++	}
++	while (qu.n != 0) {
++		static uint8_t d[QU_MAX];
++		uint32_t len, h[4];
++		lck_mtx_lock(qu.mtx);
++		len = qu.n != 0 ? qu.q[qu.r].len : 0;
++		memcpy(d, qu.q[qu.r].d, len);
++		lck_mtx_unlock(qu.mtx);
++		if (len < 16) {
++			break;
++		}
++		memcpy(h, d, 16);
++		if (h[0] == 1) {
++			if (!qr_data_from(QU_PORT, h[1], d + 16, len - 16)) {
++				break;                          /* later, when the ADSP has room */
++			}
++		} else if (h[0] == 4 && qu.nmine < sizeof(qu.mine) / sizeof(qu.mine[0])) {
++			uint32_t w[4] = { h[1], h[2], 1, QU_PORT };
++			if (!qu_intent()) {
++				break;
++			}
++			qr_ctrl(4, w);
++			qu.mine[qu.nmine].svc = h[1];
++			qu.mine[qu.nmine++].inst = h[2];
++			qu.was = qu.unit;
++			printf("SWEET QRTR: a program's service %u (0x%x) instance 0x%x announced\n", h[1], h[1], h[2]);
++		}
++		lck_mtx_lock(qu.mtx);
++		if (qu.n != 0) {
++			qu.r = (qu.r + 1) % QU_N;
++			qu.n--;
++		}
++		lck_mtx_unlock(qu.mtx);
++	}
++}
++
++static errno_t
++qu_connect(kern_ctl_ref r __unused, struct sockaddr_ctl *sac, void **info)
++{
++	errno_t e = 0;
++	*info = NULL;
++	lck_mtx_lock(qu.mtx);
++	if (qu.unit != 0) {
++		e = EBUSY;
++	} else {
++		qu.r = qu.w = qu.n = 0;
++		qu.tell = 0;
++		__asm__ volatile ("dmb ish" ::: "memory");
++		qu.unit = sac->sc_unit;
++	}
++	lck_mtx_unlock(qu.mtx);
++	return e;
++}
++
++static errno_t
++qu_disconnect(kern_ctl_ref r __unused, u_int32_t unit, void *info __unused)
++{
++	lck_mtx_lock(qu.mtx);
++	if (qu.unit == unit) {
++		qu.unit = 0;
++		qu.r = qu.w = qu.n = 0;
++	}
++	lck_mtx_unlock(qu.mtx);
++	return 0;
++}
++
++static errno_t
++qu_send(kern_ctl_ref r __unused, u_int32_t unit, void *info __unused, mbuf_t m, int flags __unused)
++{
++	size_t len = 0;
++	errno_t e = 0;
++	for (mbuf_t x = m; x != NULL; x = mbuf_next(x)) {
++		len += mbuf_len(x);
++	}
++	lck_mtx_lock(qu.mtx);
++	if (unit != qu.unit) {
++		e = ENOTCONN;
++	} else if (len < 16 || len > QU_MAX) {
++		e = EMSGSIZE;
++	} else if (qu.n == QU_N) {
++		e = ENOBUFS;
++	} else {
++		e = mbuf_copydata(m, 0, len, qu.q[qu.w].d);
++		if (e == 0) {
++			qu.q[qu.w].len = (uint32_t)len;
++			qu.w = (qu.w + 1) % QU_N;
++			qu.n++;
++		}
++	}
++	lck_mtx_unlock(qu.mtx);
++	mbuf_freem(m);
++	thread_wakeup((event_t)&ud.sleep_chan);
++	return e;
++}
++
++static void
++qu_init(void)
++{
++	static struct kern_ctl_reg reg = {
++		.ctl_name = QU_CTL,
++		.ctl_flags = CTL_FLAG_PRIVILEGED,       /* datagrams, root only */
++		.ctl_sendsize = 16384,
++		.ctl_recvsize = 65536,
++		.ctl_connect = qu_connect,
++		.ctl_disconnect = qu_disconnect,
++		.ctl_send = qu_send,
++	};
++	kern_ctl_ref c = NULL;
++	qu.grp = lck_grp_alloc_init("sweetqrtr", LCK_GRP_ATTR_NULL);
++	qu.mtx = lck_mtx_alloc_init(qu.grp, LCK_ATTR_NULL);
++	int e = ctl_register(&reg, &c);
++	printf("SWEET QRTR: socket " QU_CTL " for programs: %d\n", e);
++	if (e == 0) {
++		qu.ctl = c;
++	}
++}
++
+ /* 0371: Bluetooth and the sound processor start with or without USB */
+ static void
+ sweet_services_start(void)
+@@ -6939,6 +7169,7 @@
+ 	extern void sweet_bt_init(void);
+ 	thread_t thread;
+ 	sweet_bt_init();
++	qu_init();
+ 	if (kernel_thread_start(adsp_card_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
