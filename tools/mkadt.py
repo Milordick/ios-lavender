@@ -156,6 +156,26 @@ def backlight_node():
     ])
 
 
+def camera_node():
+    """Kernel 0387: what its camera commands may touch (format: bsd/dev/sweet_cam.c). From the phone's own device tree."""
+    fast = [0x26, 0x38, 0x28, 0x28, 0x16, 0x23, 0x3e, 0, 6, 3]          # I2C at 400 kHz from a 37.5 MHz clock
+    windows = [
+        (0xc8c0000, 0x10000),                                           # multimedia clocks and power switches
+        (0xc824000, 0x3000), (0xca00000, 0x1000), (0xca30000, 0x2000),  # receivers, their multiplexers, decoders and router
+        (0xca0c000, 0x1000), (0xca10000, 0x8000), (0xca40000, 0x3000),  # I2C controller, two picture front ends, their bus port
+        (0xcd00000, 0x40000),                                           # the multimedia SMMU
+    ] + [(0x3100000 + 0x1000 * g, 0x1000) for g in (32, 33, 35, 36, 37, 38, 39, 45, 46, 47, 48, 50, 52)] + [(0x3900000 + 0x1000 * 62, 0x1000)]
+    ldoa, clk, uv, swen, khz = 0x616f646c, 0x69786d6d, 0x7675, 0x6e657773, 0x7a484b
+    return node('camera', [
+        ('AAPL,phandle', u32(0x43414d00)),
+        ('windows', u32(*[x for w in windows for x in w])),
+        ('supplies', u32(ldoa, 11, uv, 1950000, ldoa, 11, swen, 1, clk, 0, khz, 500000)),      # sensor I/O voltage; multimedia bus clock
+        ('pmic', u32(0x800f000, 0x800a000, 0x8400000, 0x9400000)),
+        ('pmic-write', u32(0x2c2, 0x2c3)),                              # PM660L pins 3 and 4: switches of the sensors' core supplies
+        ('cci', u32(0xca0c000, 0x0f73f3f7)), ('cci-timing', u32(*fast, *fast)),
+    ])
+
+
 def usb_start_node():
     """USB without fastboot (kernel 0372): what the driver's cold start does, in triples {what, physical address, value}: 1 write,
     2 set bits, 3 clear bits, 4 wait for set, 5 wait for clear, 6 microseconds. The values are what fastboot leaves (boot498)."""
@@ -426,7 +446,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), torch_node(), backlight_node(), usb_start_node(), gpu_speed_node(), bluetooth_node()] if lavender else [] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), torch_node(), backlight_node(), usb_start_node(), gpu_speed_node(), bluetooth_node(), camera_node()] if lavender else [] if qemu else [ufs]))
 
 
 if __name__ == '__main__':

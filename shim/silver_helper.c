@@ -185,12 +185,13 @@ static int spmi_wr(uint64_t ch, uint32_t off, uint32_t v)
 }
 
 int64_t psci_system_reset(void);
+int64_t psci_system_off(void);
 
 __attribute__((noreturn)) static void reboot_to(uint32_t why, uint32_t reason)
 {
-	/* reason: 1 recovery, 2 bootloader (PON_RESTART_REASON_*) */
+	/* reason: 0 none, 1 recovery, 2 bootloader (PON_RESTART_REASON_*) */
 	box->wdt_state = (box->wdt_state & ~0xff00ull) | ((uint64_t)(why & 0xff) << 8);
-	mwr(IMEM_RESTART, reason == 2 ? 0x77665500u : 0x77665502u);
+	mwr(IMEM_RESTART, reason == 2 ? 0x77665500u : reason == 1 ? 0x77665502u : 0x77665501u);
 	uint64_t ch = spmi_chan(0, 0x08);			/* PM660 PON */
 	uint32_t sub = 0, old = 0;
 	if (ch && !spmi_rd(ch, 0x05, &sub) && !spmi_rd(ch, 0x8f, &old)) {
@@ -207,6 +208,41 @@ __attribute__((noreturn)) static void reboot_to(uint32_t why, uint32_t reason)
 		__asm__ volatile("wfe");
 }
 
+static void pause_us(uint32_t us)
+{
+	uint64_t end = rsr("cntvct_el0") + (uint64_t)us * rsr("cntfrq_el0") / 1000000;
+	while (rsr("cntvct_el0") < end)
+		;
+}
+
+/*
+ * iOS's Shut Down (kernel 0387). As Linux's qpnp-power-on and msm-poweroff do:
+ * both PMICs are told that PS_HOLD going low means "shut down" (4) and not
+ * "restart", then PS_HOLD goes low. PS_HOLD control is PON register 0x5a, its
+ * enable 0x5b bit 7 (off while the type changes).
+ */
+__attribute__((noreturn)) static void power_off(void)
+{
+	static const uint32_t sids[2] = { 2, 0 };		/* PM660L, PM660 */
+	box->wdt_state = (box->wdt_state & ~0xff00ull) | (5ull << 8);
+	for (uint32_t i = 0; i < 2; i++) {
+		uint64_t ch = spmi_chan(sids[i], 0x08);
+		uint32_t type = 0, en = 0;
+		if (!ch || spmi_rd(ch, 0x04, &type) || type != 1 || spmi_rd(ch, 0x5b, &en))	/* 1: a PON block */
+			continue;
+		spmi_wr(ch, 0x5b, en & ~0x80u);
+		pause_us(500);
+		spmi_wr(ch, 0x5a, 4);
+		spmi_wr(ch, 0x5b, en | 0x80u);
+		pause_us(500);
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	psci_system_off();
+	mwr(PSHOLD, 0);
+	for (;;)
+		__asm__ volatile("wfe");
+}
+
 static void watchdog(void)
 {
 	static uint64_t last_beat, last_change;
@@ -215,6 +251,10 @@ static void watchdog(void)
 	uint32_t cmd = box->wdt_cmd;
 	if (cmd == 1 || cmd == 2)
 		reboot_to(cmd == 1 ? 2 : 3, cmd);		/* why 2: USB recovery, 3: USB fastboot */
+	if (cmd == 3)
+		reboot_to(6, 0);				/* iOS's Restart: what the boot partition holds */
+	if (cmd == 4)
+		power_off();
 	if (!last_change)
 		last_change = now;
 	uint64_t beat = box->xnu_beat;
