@@ -1,0 +1,251 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0378: input services for sensors that a program feeds
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2377,6 +2377,9 @@
+  *   to the program:  1 = message from the ADSP's port x, the bytes follow; 4 = the ADSP has service x, instance y at port z (all known
+  *                    ones when the program connects, then each new one); 5 = that service is gone
+  * The program is one port of ours. When it goes away, so do its servers.
++ * 0378: what it learns from the sensors goes to iOS as input services (SweetHID.cpp), by the usages of iOS's own:
++ *   to the kernel:   16 = there is a sensor of usage x, its name follows; 17 = its values, three words, 16.16 (light: whole lux)
++ *   to the program:  16 = iOS wants the sensor of usage x every y microseconds, 0 = not at all
+  */
+ #define QU_CTL          "com.sweet.qrtr"
+ #define QU_PORT         0x4200u
+@@ -7111,6 +7114,47 @@
+ 	return 0;
+ }
+ 
++/* 0378: from the input service, in whatever thread sets its properties */
++void sweet_qrtr_interval(uint32_t usage, uint32_t us);
++void
++sweet_qrtr_interval(uint32_t usage, uint32_t us)
++{
++	uint32_t h[4] = { 16, usage, us, 0 }, unit = qu.unit;
++	if (qu.ctl != NULL && unit != 0) {
++		(void)ctl_enqueuedata(qu.ctl, unit, h, sizeof(h), CTL_DATA_EOR);
++	}
++}
++
++static errno_t
++qu_sensor(mbuf_t m, size_t len)
++{
++	extern int sweet_hid_sensor(uint32_t usage, const char *name, uint32_t *us);
++	extern int sweet_hid_sensor_values(uint32_t usage, const int32_t *v);
++	uint32_t h[4], us = 0;
++	int32_t v[3];
++	char name[32];
++	errno_t e = mbuf_copydata(m, 0, sizeof(h), h);
++	if (e != 0) {
++		return e;
++	}
++	if (h[0] == 17) {
++		if (len != 16 + sizeof(v)) {
++			return EMSGSIZE;
++		}
++		e = mbuf_copydata(m, 16, sizeof(v), v);
++		return e != 0 ? e : sweet_hid_sensor_values(h[1], v);
++	}
++	bzero(name, sizeof(name));
++	e = mbuf_copydata(m, 16, MIN(len - 16, sizeof(name) - 1), name);
++	if (e == 0) {
++		e = sweet_hid_sensor(h[1], name, &us);
++	}
++	if (e == 0) {
++		sweet_qrtr_interval(h[1], us);
++	}
++	return e;
++}
++
+ static errno_t
+ qu_send(kern_ctl_ref r __unused, u_int32_t unit, void *info __unused, mbuf_t m, int flags __unused)
+ {
+@@ -7118,6 +7162,12 @@
+ 	errno_t e = 0;
+ 	for (mbuf_t x = m; x != NULL; x = mbuf_next(x)) {
+ 		len += mbuf_len(x);
++	}
++	uint32_t kind = 0;
++	if (unit == qu.unit && len >= 16 && len <= QU_MAX && mbuf_copydata(m, 0, 4, &kind) == 0 && (kind == 16 || kind == 17)) {
++		e = qu_sensor(m, len);
++		mbuf_freem(m);
++		return e;
+ 	}
+ 	lck_mtx_lock(qu.mtx);
+ 	if (unit != qu.unit) {
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -21,6 +21,7 @@
+ #include <IOKit/IOTimerEventSource.h>
+ #include <libkern/c++/OSArray.h>
+ #include <pexpert/pexpert.h>
++#include <sys/errno.h>
+ 
+ #include "IOHIDEventService.h"
+ #include "IOHIDEventServiceUserClient.h"
+@@ -552,6 +553,162 @@
+ 	collection->release();
+ }
+ 
++/*
++ * 0378: a sensor whose values come from a program (sweet-sensord, over the socket "com.sweet.qrtr"; the sensors hang on the ADSP).
++ * These are services of the kernel and not the event system's virtual ones, because CoreBrightness looks the light sensor up in the
++ * registry and stops the window server when it is not there. What the usages mean is iOS's: page 0xff00, 3 accelerometer (g),
++ * 9 gyroscope (degrees/s), 10 compass (microtesla), 4 ambient light (lux). Values are 16.16, the light a whole number.
++ */
++#define SWEET_SENSORS 8
++class SweetHIDSensor : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDSensor);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching, IOOptionBits options) APPLE_KEXT_OVERRIDE;
++	void values(const int32_t *v);
++	UInt32 fUsage;
++	UInt32 fInterval;                               /* us, as iOS wants it; 0: nobody does */
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return 0xff00; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return fUsage; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 0x100 + fUsage; }
++	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 0; }
++private:
++	IOLock *fLock;
++	IOHIDEvent *fLast;
++};
++OSDefineMetaClassAndStructors(SweetHIDSensor, IOHIDEventService);
++
++static SweetHIDSensor *gSweetSensors[SWEET_SENSORS];
++extern "C" void sweet_qrtr_interval(uint32_t usage, uint32_t us);
++
++bool
++SweetHIDSensor::start(IOService *provider)
++{
++	fLock = IOLockAlloc();
++	if (!fLock || !IOHIDEventService::start(provider)) {
++		return false;
++	}
++	registerService();
++	return true;
++}
++
++void
++SweetHIDSensor::free(void)
++{
++	OSSafeReleaseNULL(fLast);
++	if (fLock) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++	IOHIDEventService::free();
++}
++
++IOReturn
++SweetHIDSensor::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject(kIOHIDReportIntervalKey)) : NULL;
++	if (n) {
++		fInterval = n->unsigned32BitValue();
++		setProperty(kIOHIDReportIntervalKey, fInterval, 32);
++		sweet_qrtr_interval(fUsage, fInterval);
++	}
++	return IOHIDEventService::setProperties(properties);
++}
++
++IOHIDEvent *
++SweetHIDSensor::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options __unused)
++{
++	IOHIDEvent *e = NULL;
++	IOLockLock(fLock);
++	if (fLast && fLast->getType() == type) {
++		e = fLast;
++		e->retain();
++	}
++	IOLockUnlock(fLock);
++	return e;
++}
++
++void
++SweetHIDSensor::values(const int32_t *v)
++{
++	uint64_t now = mach_absolute_time();
++	IOHIDEvent *e = NULL, *old;
++	switch (fUsage) {
++	case 3:
++		e = IOHIDEvent::accelerometerEvent(now, v[0], v[1], v[2]);
++		break;
++	case 9:
++		e = IOHIDEvent::gyroEvent(now, v[0], v[1], v[2]);
++		break;
++	case 10:
++		e = IOHIDEvent::compassEvent(now, v[0], v[1], v[2]);
++		break;
++	case 4:
++		e = IOHIDEvent::ambientLightSensorEvent(now, (UInt32)v[0], (UInt32)0);
++		break;
++	}
++	if (!e) {
++		return;
++	}
++	dispatchEvent(e);
++	IOLockLock(fLock);
++	old = fLast;
++	fLast = e;
++	IOLockUnlock(fLock);
++	OSSafeReleaseNULL(old);
++}
++
++/* for the socket's code, one program at a time: is there such a sensor (make it), what interval does iOS want, here are values */
++extern "C" int
++sweet_hid_sensor(uint32_t usage, const char *name, uint32_t *us)
++{
++	int i;
++	for (i = 0; i < SWEET_SENSORS && gSweetSensors[i] && gSweetSensors[i]->fUsage != usage; i++) {
++	}
++	if (i == SWEET_SENSORS || (usage != 3 && usage != 4 && usage != 9 && usage != 10) || !gSweetTouch) {
++		return ENXIO;
++	}
++	if (!gSweetSensors[i]) {
++		IOService *provider = gSweetTouch->getProvider();
++		SweetHIDSensor *s = OSTypeAlloc(SweetHIDSensor);
++		if (!s || !provider || !s->init()) {
++			OSSafeReleaseNULL(s);
++			return ENOMEM;
++		}
++		s->fUsage = usage;
++		s->setName(name);
++		if (!s->attach(provider)) {
++			s->release();
++			return ENXIO;
++		}
++		if (!s->start(provider)) {
++			s->detach(provider);
++			s->release();
++			return ENXIO;
++		}
++		gSweetSensors[i] = s;                   /* for good */
++		IOLog("SWEET HID: sensor \"%s\", usage %u\n", name, usage);
++	}
++	*us = gSweetSensors[i]->fInterval;
++	return 0;
++}
++
++extern "C" int
++sweet_hid_sensor_values(uint32_t usage, const int32_t *v)
++{
++	for (int i = 0; i < SWEET_SENSORS && gSweetSensors[i]; i++) {
++		if (gSweetSensors[i]->fUsage == usage) {
++			gSweetSensors[i]->values(v);
++			return 0;
++		}
++	}
++	return ENXIO;
++}
++
+ /* 0358: what the button on the headphone cable sends, page << 16 | usage: the telephone's hook, which iOS also takes in calls */
+ extern "C" uint32_t sweet_hid_cable;
+ uint32_t sweet_hid_cable = 0x000b0021;
