@@ -1,0 +1,55 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0384: the proximity sensor as an input service
+
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -613,7 +613,27 @@
+ {
+ 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+ 	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject(kIOHIDReportIntervalKey)) : NULL;
+-	if (n) {
++	if (fUsage == 8) {
++		/*
++		 * 0384: backboardd turns proximity detection on (in a call) with "DetectionMode", 0 is off. The program that feeds
++		 * us sees it as an interval; only changes are events.
++		 */
++		n = d ? OSDynamicCast(OSNumber, d->getObject("DetectionMode")) : NULL;
++		if (n) {
++			IOHIDEvent *old = NULL;
++			fInterval = n->unsigned32BitValue() != 0 ? 200000 : 0;
++			setProperty("DetectionMode", n->unsigned32BitValue(), 32);
++			IOLog("SWEET HID: proximity detection mode %u\n", n->unsigned32BitValue());
++			if (fInterval == 0) {
++				IOLockLock(fLock);
++				old = fLast;
++				fLast = NULL;
++				IOLockUnlock(fLock);
++				OSSafeReleaseNULL(old);
++			}
++			sweet_qrtr_interval(fUsage, fInterval);
++		}
++	} else if (n) {
+ 		fInterval = n->unsigned32BitValue();
+ 		setProperty(kIOHIDReportIntervalKey, fInterval, 32);
+ 		sweet_qrtr_interval(fUsage, fInterval);
+@@ -649,6 +669,10 @@
+ 	case 10:
+ 		e = IOHIDEvent::compassEvent(now, v[0], v[1], v[2]);
+ 		break;
++	case 8:
++		/* something at the earpiece: what iOS takes for "held to the ear" */
++		e = IOHIDEvent::proximityEvent(now, (IOHIDProximityDetectionMask)(v[0] != 0 ? kIOHIDProximityDetectionReceiver : 0), 0);
++		break;
+ 	case 4:
+ 		e = IOHIDEvent::ambientLightSensorEvent(now, (UInt32)v[0], (UInt32)0);
+ 		break;
+@@ -686,7 +710,7 @@
+ 	int i;
+ 	for (i = 0; i < SWEET_SENSORS && gSweetSensors[i] && gSweetSensors[i]->fUsage != usage; i++) {
+ 	}
+-	if (i == SWEET_SENSORS || (usage != 3 && usage != 4 && usage != 9 && usage != 10 &&
++	if (i == SWEET_SENSORS || (usage != 3 && usage != 4 && usage != 8 && usage != 9 && usage != 10 &&
+ 	    usage != kHIDUsage_Snsr_Orientation_DeviceOrientation) || !gSweetTouch) {
+ 		return ENXIO;
+ 	}
