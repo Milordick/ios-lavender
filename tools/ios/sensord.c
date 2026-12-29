@@ -4,9 +4,9 @@
  * are, on which pins, their calibration) from a server on this side: the phone's own file, copied to /private/var/sweet-sns.reg.
  * Only when it has that does the sensor manager appear.
  * iOS gets them as input services of the kernel (0378) with the usages of Apple's own (page 0xff00: 3 accelerometer, 9 gyroscope,
- * 10 compass, 4 ambient light; and page 0x20, 138: which way up, worked out here, 0379), over the same socket: CoreMotion and CoreBrightness look for these. A sensor only runs while
+ * 10 compass, 4 ambient light, 8 proximity: 0384; and page 0x20, 138: which way up, worked out here, 0379), over the same socket: CoreMotion and CoreBrightness look for these. A sensor only runs while
  * somebody in iOS has asked for its reports.
- * Log: sensors and states. "sweet-sensord show": values too, and /private/var/sweet-sensor-test ("x y z" in g, then lux) replaces
+ * Log: sensors and states. "sweet-sensord show": values too, and /private/var/sweet-sensor-test ("x y z" in g, lux, 1 = something near) replaces
  * what the sensors say, for tests without anybody turning the phone.
  */
 #include <pthread.h>
@@ -64,7 +64,7 @@ static bool show;
 static struct sensor { uint8_t id; char type[17]; uint16_t rate; uint32_t reports; } sensors[16];
 static unsigned nsensors;
 static bool testing;                                    /* the test file's values */
-static double test[4];
+static double test[5];
 
 #define ORIENTATION 138                                 /* of page 0x20: 1 portrait, 2 upside down, 3 and 4 landscape, 5 face up, 6 face down */
 static struct service {
@@ -77,6 +77,7 @@ static struct service {
 	{ "GYRO", "Gyroscope", 0, 0, 9, 0, 0 },
 	{ "MAG", "Compass", 0, 0, 10, 0, 0 },
 	{ "PROX_LIGHT", "Ambient light", 1, 0x80, 4, 0, 0 },
+	{ "PROX_LIGHT", "Proximity", 0, 0, 8, 0, 0 },
 	{ "ACCEL", "Device orientation", 0, 0x80, ORIENTATION, 0, 0 },
 };
 #define NSERVICES (sizeof(services) / sizeof(services[0]))
@@ -268,6 +269,7 @@ run(struct service *v)
  * Returns 0 when there is nothing new.
  */
 static int up, up_next, up_times;
+static int near = -1;           /* the proximity sensor's last word since iOS asked for it */
 
 static int
 orientation(double x, double y, double z)
@@ -331,6 +333,15 @@ give(struct service *v, const int32_t *q)
 		o[1] = x * 100;
 		o[2] = -z * 100;
 		break;
+	case 8:                                                 /* 0: nothing near; iOS hears of changes only */
+		w[0] = testing ? test[4] != 0 : q[0] != 0;
+		if (near != w[0]) {
+			near = w[0];
+			w[1] = w[2] = 0;
+			(void)tell(K_VALUES, v->usage, 0, w, sizeof(w));
+			say("%s: %s", v->product, near ? "near" : "far");
+		}
+		return;
 	case 4:
 		o[0] = (testing ? test[3] : x < 0 ? 0 : x) / 65536;     /* a whole number, not 16.16 */
 		static int lux = -1000;                         /* the last one in the log: a new one when it is twice or half that */
@@ -480,6 +491,9 @@ receive(void *arg)
 					if (h[1] == ORIENTATION) {
 						up = up_next = up_times = 0;    /* whoever asks wants to hear it */
 					}
+					if (h[1] == 8) {
+						near = -1;
+					}
 					run(&services[i]);
 				}
 			}
@@ -503,7 +517,8 @@ main(int argc, char **argv)
 		sleep(1);
 		if (show) {
 			FILE *f = fopen("/private/var/sweet-sensor-test", "r");
-			testing = f != NULL && fscanf(f, "%lf %lf %lf %lf", &test[0], &test[1], &test[2], &test[3]) == 4;
+			test[4] = 0;
+			testing = f != NULL && fscanf(f, "%lf %lf %lf %lf %lf", &test[0], &test[1], &test[2], &test[3], &test[4]) >= 4;
 			if (f != NULL) {
 				fclose(f);
 			}

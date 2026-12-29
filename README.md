@@ -32,8 +32,8 @@ This is a port of [MakrSas/ios-topaz](https://github.com/MakrSas/ios-topaz) (Red
 | Wi-Fi | WCN3990 driven from the kernel, set up from iOS's own Settings: networks are listed, WPA2 networks can be joined and are joined again after a restart; it uses the phone's own MAC address. Not yet: WPA3-only networks |
 | Bluetooth | Partly: on, off, searching and pairing work; sound is not tried yet (newer than v0.1.0) |
 | Flashlight | Control Center (with its brightness levels) and the lock screen button (newer than v0.1.0) |
-| Auto-rotate | Landscape in both directions; motion and light sensors through the ADSP (newer than v0.1.0) |
-| Not yet | Camera, proximity sensor in calls, fingerprint reader |
+| Sensors | Auto-rotate in both directions, light, and proximity (screen off at the ear; not yet tried in a real call), through the ADSP (newer than v0.1.0) |
+| Not yet | Camera, fingerprint reader |
 | Will not work | Siri's server side and the online content of Podcasts, Weather and Stocks: their servers want proof of a genuine Apple device, which this port does not fake |
 
 `NOTES.md` is the full engineering log: every boot, every patch, what was observed and what is still a guess.
