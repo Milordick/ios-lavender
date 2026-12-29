@@ -1,0 +1,29 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0393: photos in ordinary memory, not in the pool of the display
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1130,7 +1130,12 @@
+ 			    client_address->unsigned64BitValue(), used, s->width, s->height, s->pixelFormat, ret);
+ 		}
+ 	}
+-	if (ret == kIOReturnSuccess && s->memory == NULL) {
++	/*
++	 * 0393: a photo (two planes, 18 MB at 12 megapixels) is worked on by programs and never drawn as it is: ordinary
++	 * memory. A few of them filled the pool, and the window server had none for its command buffers.
++	 */
++	const bool photo = s->planeCount > 1 && s->allocSize > (8u << 20);
++	if (ret == kIOReturnSuccess && s->memory == NULL && !photo) {
+ 		s->memory = sweet_pool_alloc(s->allocSize, NULL);
+ 		if (s->memory != NULL) {
+ 			if (sweet_scanout_high && sweet_scanout_eligible(s)) {
+@@ -1198,7 +1203,7 @@
+ 				(void)PE_parse_boot_argn("sweetsurf_contig", &v, sizeof(v));
+ 				contig = v;
+ 			}
+-			if (contig == 1) {
++			if (contig == 1 && !photo) {
+ 				static uint32_t got, missed;
+ 				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,

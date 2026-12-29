@@ -564,11 +564,12 @@ paint(IOSurfaceRef s, uint32_t w, uint32_t h)
 }
 
 /* exposure: the picture's middle brightness; first the time, then the gain. White: grey on average, slowly */
+static uint32_t lines, gain;                            /* as the sensor has them; 0: not told since it was switched on */
+
 static void
 expose(const struct mode *m)
 {
 	static double e = 400;                          /* lines at gain 1 */
-	static uint32_t lines, gain;
 	const double mean = means[1] / 16.0 - BLACK, aim = 48, top = m->frame - conf.spare;
 	const double k = aim / (mean < 1 ? 1 : mean);
 	if (k > 1.1 || k < 0.9) {
@@ -665,6 +666,7 @@ run(const struct mode *m)
 	chroma = calloc(2, m->w / 2 * (m->h / 2));
 	curves();
 	sensor_power(true);
+	lines = gain = 0;
 	receive();
 	receiver_on(m, memory_pa, memory_pa + size);
 	const struct reg first = conf.init[0], go = { 0x100, conf.wide == 2 ? 0x100 : 1, 0 }, halt = { 0x100, 0, 0 };

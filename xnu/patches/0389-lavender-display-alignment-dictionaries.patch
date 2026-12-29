@@ -1,0 +1,25 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -655,7 +655,21 @@
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	/* 0389: dictionaries, as FigGetAlignmentForIOSurfaceOutputToDisplayService wants them; a number here ended mediaserverd at the
++	 * start of each camera preview */
++	static const struct { const char *name, *key; } rows[] = {
++		{ "DisplayPipePlaneBaseAlignment", "PlaneBaseAlignmentLinear" },
++		{ "DisplayPipeStrideRequirements", "StrideLinearHorizontal" },
++	};
++	for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
++		OSDictionary *d = OSDictionary::withCapacity(1);
++		OSNumber *v = OSNumber::withNumber(64, 32);
++		if (d && v && d->setObject(rows[i].key, v)) {
++			setProperty(rows[i].name, d);
++		}
++		OSSafeReleaseNULL(v);
++		OSSafeReleaseNULL(d);
++	}
+ 	registerService();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
