@@ -6,7 +6,8 @@
  * iOS gets them as input services of the kernel (0378) with the usages of Apple's own (page 0xff00: 3 accelerometer, 9 gyroscope,
  * 10 compass, 4 ambient light, 8 proximity: 0384; and page 0x20, 138: which way up, worked out here, 0379), over the same socket: CoreMotion and CoreBrightness look for these. A sensor only runs while
  * somebody in iOS has asked for its reports.
- * Log: sensors and states. "sweet-sensord show": values too, and /private/var/sweet-sensor-test ("x y z" in g, lux, 1 = something near) replaces
+ * Apple's motion coprocessor is stood in for too (page 0xff0c, 0386): attitude and compass heading (fusion.h), steps (steps.h).
+ * Log: sensors and states. "sweet-sensord show": values too, and /private/var/sweet-sensor-test ("x y z" in g, lux, 1 = something near, steps a second) replaces
  * what the sensors say, for tests without anybody turning the phone.
  */
 #include <pthread.h>
@@ -24,6 +25,8 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include "fusion.h"
+#include "steps.h"
 
 /* kernel control sockets; the iOS SDK leaves these out */
 struct ctl_info { uint32_t ctl_id; char ctl_name[96]; };
@@ -64,8 +67,10 @@ static bool show;
 static struct sensor { uint8_t id; char type[17]; uint16_t rate; uint32_t reports; } sensors[16];
 static unsigned nsensors;
 static bool testing;                                    /* the test file's values */
-static double test[5];
+static double test[6];
 
+#define FUSED(n)    (0xff0cu << 16 | (n))               /* page 0xff0c: what several sensors say together (kernel 0386) */
+#define INNER(n)    (0xffffu << 16 | (n))               /* not a service: a sensor for the fused ones */
 #define ORIENTATION 138                                 /* of page 0x20: 1 portrait, 2 upside down, 3 and 4 landscape, 5 face up, 6 face down */
 static struct service {
 	const char *type, *product;
@@ -79,6 +84,15 @@ static struct service {
 	{ "PROX_LIGHT", "Ambient light", 1, 0x80, 4, 0, 0 },
 	{ "PROX_LIGHT", "Proximity", 0, 0, 8, 0, 0 },
 	{ "ACCEL", "Device orientation", 0, 0x80, ORIENTATION, 0, 0 },
+	{ "ACCEL", "accelerometer for motion", 0, 0x40, INNER(3), 0, 0 },
+	{ "MAG", "compass for motion", 0, 0x40, INNER(10), 0, 0 },
+	{ "GYRO", "gyroscope for motion", 0, 0x40, INNER(9), 0, 0 },
+	{ "ACCEL", "accelerometer for steps", 0, 0xc0, INNER(1), 1000000 / STEP_HZ, 0 },
+	{ "", "Motion coprocessor", 0, 0, FUSED(1), 0, 0 },
+	{ "", "Motion 9 axes", 0, 0, FUSED(4), 0, 0 },
+	{ "", "Motion 6 axes", 0, 0, FUSED(5), 0, 0 },
+	{ "", "Motion 3 axes", 0, 0, FUSED(7), 0, 0 },
+	{ "", "Compass heading", 0, 0, FUSED(8), 0, 0 },
 };
 #define NSERVICES (sizeof(services) / sizeof(services[0]))
 
@@ -252,9 +266,9 @@ run(struct service *v)
 	}
 	struct msg m;
 	uint8_t id = s->id | v->report, action = hz ? 1 : 2;
-	uint32_t rate = hz << 16;
+	uint32_t rate = v->usage == INNER(1) ? 1 << 16 : hz << 16;      /* steps: the ADSP collects, one package a second (slower than that it sends none) */
 	uint8_t item[9] = { 1, s->id, v->kind, 3, 0, (uint8_t)hz, (uint8_t)(hz >> 8), 1, 0 };
-	say("%s: %u reports a second", v->product, hz);
+	say("%s: %u samples a second", v->product, hz);
 	m_start(&m, 0, txn++, SMGR_BUFFER);
 	m_tlv(&m, 1, &id, 1);
 	m_tlv(&m, 2, &action, 1);
@@ -298,6 +312,183 @@ orientation(double x, double y, double z)
  * The sensors' axes are north-east-down for a phone lying on its back (x to its top, y to its right, z into the table), in m/s2 of
  * what holds it, rad/s, gauss. iOS: x to the right, y to the top, z out of the screen; g of what pulls it, degrees/s, microtesla.
  */
+/* ---- the fused services: fusion.h, and the reports of Apple's motion coprocessor ---- */
+
+#define COMPASS_FILE "/private/var/sweet-compass-cal"   /* what the phone itself adds to the magnetic field, for the next start */
+static struct fusion fused;
+static double fused_at;                                 /* time of the last gyroscope sample, s */
+static bool fused_on;
+
+static double
+seconds(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_UPTIME_RAW, &t);
+	return (double)t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static void
+fused_put(uint8_t *b, size_t at, const double *v, int n)
+{
+	for (int i = 0; i < n; i++) {
+		float f = (float)v[i];
+		memcpy(b + at + 4 * i, &f, 4);
+	}
+}
+
+/* at most once a minute, when north is known well and the value has changed; never with "show", whose test values would spoil it */
+static void
+fused_save(double now, double sure)
+{
+	static double at = -60, last[3];
+	const double *b = fused.s + 3;
+	if (show || now - at < 60 || sure > 5 || fabs(b[0] - last[0]) + fabs(b[1] - last[1]) + fabs(b[2] - last[2]) < 3) {
+		return;
+	}
+	FILE *f = fopen(COMPASS_FILE, "w");
+	if (f != NULL) {
+		fprintf(f, "%.1f %.1f %.1f\n", b[0], b[1], b[2]);
+		fclose(f);
+		say("compass: own field %.0f %.0f %.0f uT, north to %.0f degrees", b[0], b[1], b[2], sure);
+	}
+	at = now;
+	memcpy(last, b, sizeof(last));
+}
+
+/* the services somebody listens to, each at its own pace, after a sample of the gyroscope */
+static void
+fused_send(double now)
+{
+	static double due[NSERVICES];
+	double q[4], R[3][3], north = fu_north(&fused, q), sure = fu_sure(&fused), user[3], a = sure > 45 ? -1 : sure < 5 ? 5 : sure;
+	const int8_t level = sure < 6 ? 2 : sure < 15 ? 1 : sure < 45 ? 0 : -1;
+	fu_matrix(fused.q, R);
+	for (int i = 0; i < 3; i++) {
+		user[i] = fused.pull[i] + R[2][i];              /* without what always pulls down */
+	}
+	/* bits: accelerometer corrects tilt, compass corrects yaw, bias known, attitude there, gyroscope and compass calibrated, north */
+	const uint16_t ok = 1 << 2 | 1 << 4 | 1 << 8 | (fused.rest > 0 || fused.age > 10 ? 1 << 9 : 0),
+	    ok9 = (uint16_t)(ok | (level > 0 ? 1 << 3 | 1 << 10 | 1 << 13 : 0));
+	for (unsigned i = 0; i < NSERVICES; i++) {
+		struct service *v = &services[i];
+		uint8_t b[0x58];
+		if (v->usage >> 16 != 0xff0c || v->usage == FUSED(1) || v->us == 0 || now < due[i]) {
+			continue;
+		}
+		due[i] = (now - due[i] > 1 ? now : due[i]) + v->us / 1e6 - 0.001;
+		memset(b, 0, sizeof(b));
+		if (v->usage == FUSED(5) || v->usage == FUSED(7)) {
+			b[0] = v->usage == FUSED(5) ? 3 : 4;
+			memcpy(b + 1, &ok, 2);
+			fused_put(b, 0x0c, fused.q, 4);
+			fused_put(b, 0x1c, fused.rate, 3);
+			fused_put(b, 0x28, user, 3);
+			(void)tell(K_VALUES, v->usage, 0, b, 0x34);
+			continue;
+		}
+		b[0] = 2;
+		b[1] = (uint8_t)level;
+		memcpy(b + 2, &ok9, 2);
+		fused_put(b, 0x10, fused.mag, 3);
+		fused_put(b, 0x1c, q, 4);
+		fused_put(b, 0x2c, fused.rate, 3);
+		fused_put(b, 0x38, user, 3);
+		fused_put(b, 0x44, &north, 1);
+		fused_put(b, 0x48, &a, 1);
+		fused_put(b, 0x4c, fused.s + 3, 3);
+		(void)tell(K_VALUES, v->usage, 0, b, 0x58);
+	}
+	static int was = -2;
+	if (level != was) {
+		say("compass: accuracy level %d (north to %.0f degrees)", level, sure);
+		was = level;
+	}
+	fused_save(now, sure);
+}
+
+/* the sensors under them run while somebody listens */
+static void
+fused_run(void)
+{
+	uint32_t motion = 0, north = 0;
+	for (unsigned i = 0; i < NSERVICES; i++) {
+		if (services[i].usage >> 16 == 0xff0c && services[i].usage != FUSED(1) && services[i].us != 0) {
+			motion = 10000;
+			north |= services[i].usage == FUSED(4) || services[i].usage == FUSED(8) ? 50000 : 0;
+		}
+	}
+	if (motion != 0 && !fused_on) {
+		double b[3] = { 0, 0, 0 };
+		FILE *f = fopen(COMPASS_FILE, "r");
+		bool known = f != NULL && fscanf(f, "%lf %lf %lf", &b[0], &b[1], &b[2]) == 3;
+		if (f != NULL) {
+			fclose(f);
+		}
+		double gyro[3];
+		memcpy(gyro, fused.bias, sizeof(gyro));
+		fu_start(&fused, known ? b : NULL, known ? 8 : 100);
+		memcpy(fused.bias, gyro, sizeof(gyro));         /* that one stays */
+		fused_at = 0;
+	}
+	fused_on = motion != 0;
+	for (unsigned i = 0; i < NSERVICES; i++) {
+		if (services[i].usage >> 16 == 0xffff && services[i].usage != INNER(1)) {
+			services[i].us = services[i].usage == INNER(10) ? north : motion;
+			run(&services[i]);
+		}
+	}
+}
+
+/* ---- steps: steps.h, always; the report is number 4 of Apple's motion coprocessor ---- */
+
+static struct steps walked;
+
+/* after each package of samples */
+static void
+steps_send(void)
+{
+	static uint32_t told;
+	if (walked.count == told) {
+		return;
+	}
+	const double stride = st_stride(walked.cadence);
+	const double v[] = { walked.cadence > 0 ? 1 / (stride * walked.cadence) : 0, walked.active }, beat = walked.cadence;
+	const uint32_t more = walked.count - told, first = (uint32_t)(fmin(walked.t - walked.first, 2000) * 1e6),
+	    late = (uint32_t)((walked.t - walked.last) * 1e6);
+	uint8_t b[0x40] = { 4, (uint8_t)(stride * 100) };
+	memcpy(b + 4, &walked.count, 4);
+	fused_put(b, 0x1c, v, 2);                       /* pace, s/m; time walked, s */
+	b[0x24] = more > 255 ? 255 : (uint8_t)more;
+	fused_put(b, 0x28, &beat, 1);
+	memcpy(b + 0x2c, &first, 4);                    /* the walk's first step and the last one, us ago */
+	memcpy(b + 0x30, &late, 4);
+	(void)tell(K_VALUES, FUSED(1), 0, b, sizeof(b));
+	if (show || told == 0) {
+		say("steps: %u, %.1f a second", walked.count, walked.cadence);
+	}
+	told = walked.count;
+}
+
+static void
+fused_sample(uint32_t usage, const double *o)
+{
+	static double mag_at;
+	double now = seconds();
+	if (usage == INNER(3)) {
+		fu_accel(&fused, o);
+	} else if (usage == INNER(10)) {
+		fu_mag(&fused, o, now - mag_at > 1 ? 0.05 : now - mag_at);
+		mag_at = now;
+	} else {
+		double w[3] = { o[0] / DEG, o[1] / DEG, o[2] / DEG };
+		fu_gyro(&fused, w, fused_at == 0 ? 0.01 : now - fused_at);
+		fused_at = now;
+		if (fused.up) {
+			fused_send(now);
+		}
+	}
+}
+
 static void
 give(struct service *v, const int32_t *q)
 {
@@ -307,7 +498,7 @@ give(struct service *v, const int32_t *q)
 	if (v->us == 0) {
 		return;
 	}
-	switch (v->usage) {
+	switch (v->usage >> 16 == 0xffff ? v->usage & 0xffff : v->usage) {
 	case ORIENTATION:
 		w[0] = testing ? orientation(test[0], test[1], test[2]) : orientation(-y / 9.80665, -x / 9.80665, z / 9.80665);
 		w[1] = w[2] = 0;
@@ -318,6 +509,7 @@ give(struct service *v, const int32_t *q)
 			}
 		}
 		return;
+	case 1:
 	case 3:
 		o[0] = testing ? test[0] : -y / 9.80665;
 		o[1] = testing ? test[1] : -x / 9.80665;
@@ -351,6 +543,16 @@ give(struct service *v, const int32_t *q)
 			lux = now;
 		}
 		break;
+	}
+	if (v->usage == INNER(1)) {
+		/* test: so many steps a second */
+		double k = testing && test[5] > 0 ? 1 + 0.25 * sin(6.28318 * test[5] * walked.t) : 1;
+		st_sample(&walked, o[0] * k, o[1] * k, o[2] * k);
+		return;
+	}
+	if (v->usage >> 16 == 0xffff) {
+		fused_sample(v->usage, o);
+		return;
 	}
 	for (int i = 0; i < 3; i++) {
 		w[i] = (int32_t)(o[i] * 65536);
@@ -411,8 +613,8 @@ manager(const uint8_t *d, size_t n)
 			say("sensors: reports asked for: %d", v == NULL ? -1 : v[0]);
 		}
 	} else if (id == SMGR_REPORT && (v = tlv(d, n, 1, &l)) != NULL && l >= 1) {
-		struct sensor *s = sensor(v[0] & 0x7f);
-		uint8_t report = v[0] & 0x80;
+		struct sensor *s = sensor(v[0] & 0x3f);
+		uint8_t report = v[0] & 0xc0;
 		v = tlv(d, n, 3, &l);
 		if (s == NULL || v == NULL) {
 			return;
@@ -430,6 +632,9 @@ manager(const uint8_t *d, size_t n)
 					give(&services[j], q);
 				}
 			}
+		}
+		if (report == 0xc0) {
+			steps_send();
 		}
 	}
 }
@@ -457,6 +662,9 @@ receive(void *arg)
 	}
 	(void)tell(K_SERVER, REG_SERVICE, REG_INSTANCE, NULL, 0);
 	for (unsigned i = 0; i < NSERVICES; i++) {
+		if (services[i].usage >> 16 == 0xffff) {
+			continue;
+		}
 		if (!tell(K_SENSOR, services[i].usage, 0, services[i].product, strlen(services[i].product))) {
 			say("%s: iOS did not take it", services[i].product);
 		}
@@ -494,6 +702,10 @@ receive(void *arg)
 					if (h[1] == 8) {
 						near = -1;
 					}
+					if (h[1] >> 16 == 0xff0c) {
+						fused_run();
+						break;
+					}
 					run(&services[i]);
 				}
 			}
@@ -517,8 +729,9 @@ main(int argc, char **argv)
 		sleep(1);
 		if (show) {
 			FILE *f = fopen("/private/var/sweet-sensor-test", "r");
-			test[4] = 0;
-			testing = f != NULL && fscanf(f, "%lf %lf %lf %lf %lf", &test[0], &test[1], &test[2], &test[3], &test[4]) >= 4;
+			test[4] = test[5] = 0;
+			testing = f != NULL && fscanf(f, "%lf %lf %lf %lf %lf %lf", &test[0], &test[1], &test[2], &test[3],
+			    &test[4], &test[5]) >= 4;
 			if (f != NULL) {
 				fclose(f);
 			}
