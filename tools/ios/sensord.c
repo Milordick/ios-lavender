@@ -12,6 +12,7 @@
  */
 #include <pthread.h>
 #include <errno.h>
+#include <mach/mach_time.h>
 #include <math.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -443,6 +444,21 @@ fused_run(void)
 
 static struct steps walked;
 
+/*
+ * Which time of ours is which of the motion coprocessor's: its report 0xb0, {u64 mach time, u64 its own clock, us}. The camera
+ * service waits for the first one without end (CMMotionManager's setSidebandTimeSyncHandler:) and never closes the camera without
+ * it. Our reports have no clock of their own, so it is the time since start.
+ */
+static void
+clocks_send(void)
+{
+	uint8_t b[17] = { 0xb0 };
+	const uint64_t mach = mach_absolute_time(), us = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+	memcpy(b + 1, &mach, 8);
+	memcpy(b + 9, &us, 8);
+	(void)tell(K_VALUES, FUSED(1), 0, b, sizeof(b));
+}
+
 /* after each package of samples */
 static void
 steps_send(void)
@@ -635,6 +651,7 @@ manager(const uint8_t *d, size_t n)
 		}
 		if (report == 0xc0) {
 			steps_send();
+			clocks_send();                          /* once a second, with the package that comes anyway */
 		}
 	}
 }
