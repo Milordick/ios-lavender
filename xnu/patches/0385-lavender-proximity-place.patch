@@ -1,0 +1,16 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0385: the proximity sensor's place
+
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -593,6 +593,9 @@
+ 	if (!fLock || !IOHIDEventService::start(provider)) {
+ 		return false;
+ 	}
++	if (fUsage == 8) {
++		setProperty("Placement", 1, 32);        /* at the top of the front: backboardd takes no other, and stumbles over it */
++	}
+ 	registerService();
+ 	return true;
+ }
