@@ -1,0 +1,56 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0379: which way up the device is, as an input service
+
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -558,6 +558,8 @@
+  * These are services of the kernel and not the event system's virtual ones, because CoreBrightness looks the light sensor up in the
+  * registry and stops the window server when it is not there. What the usages mean is iOS's: page 0xff00, 3 accelerometer (g),
+  * 9 gyroscope (degrees/s), 10 compass (microtesla), 4 ambient light (lux). Values are 16.16, the light a whole number.
++ * 0379: and page 0x20, 138: which way up the device is, as a whole number of CoreMotion's (1 portrait ... 6 face down). On this
++ * model CoreMotion takes that from a sensor and does not work it out from the accelerometer.
+  */
+ #define SWEET_SENSORS 8
+ class SweetHIDSensor : public IOHIDEventService {
+@@ -571,7 +573,7 @@
+ 	UInt32 fUsage;
+ 	UInt32 fInterval;                               /* us, as iOS wants it; 0: nobody does */
+ protected:
+-	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return 0xff00; }
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return fUsage == kHIDUsage_Snsr_Orientation_DeviceOrientation ? kHIDPage_Sensor : 0xff00; }
+ 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return fUsage; }
+ 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 0x100 + fUsage; }
+ 	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 0; }
+@@ -650,6 +652,21 @@
+ 	case 4:
+ 		e = IOHIDEvent::ambientLightSensorEvent(now, (UInt32)v[0], (UInt32)0);
+ 		break;
++	case kHIDUsage_Snsr_Orientation_DeviceOrientation:
++		if (v[0] < 0 || v[0] > 6) {
++			return;
++		}
++		e = IOHIDEvent::orientationEvent(now, kIOHIDOrientationTypeCMUsage);
++		if (e) {
++			/* the time at the sensor: CoreMotion leaves out what is not newer than the last */
++			IOHIDEvent *t = IOHIDEvent::vendorDefinedEvent(now, 0xff15, 2, 0, (UInt8 *)&now, sizeof(now));
++			e->setIntegerValue(kIOHIDEventFieldOrientationDeviceOrientationUsage, 0x64 + v[0]);
++			if (t) {
++				e->appendChild(t);
++				t->release();
++			}
++		}
++		break;
+ 	}
+ 	if (!e) {
+ 		return;
+@@ -669,7 +686,8 @@
+ 	int i;
+ 	for (i = 0; i < SWEET_SENSORS && gSweetSensors[i] && gSweetSensors[i]->fUsage != usage; i++) {
+ 	}
+-	if (i == SWEET_SENSORS || (usage != 3 && usage != 4 && usage != 9 && usage != 10) || !gSweetTouch) {
++	if (i == SWEET_SENSORS || (usage != 3 && usage != 4 && usage != 9 && usage != 10 &&
++	    usage != kHIDUsage_Snsr_Orientation_DeviceOrientation) || !gSweetTouch) {
+ 		return ENXIO;
+ 	}
+ 	if (!gSweetSensors[i]) {
